@@ -1,0 +1,10 @@
+# Replace gateway.example.com with the hostname for your gateway.
+gateway.example.com {
+    reverse_proxy 127.0.0.1:8787 {
+        flush_interval -1
+        transport http {
+            dial_timeout 30s
+            response_header_timeout 1800s
+        }
+    }
+}

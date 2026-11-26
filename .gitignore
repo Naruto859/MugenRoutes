@@ -1,0 +1,30 @@
+# secrets & local state  -  never commit
+data.db
+data.db-*
+.bak/
+proxies.txt
+.env
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+preview/
+
+data/
+# the sandbox symlinks `data` at the DB dir; match the symlink itself, not just a dir
+data
+
+# Local credentials and runtime state
+*proxies*.txt
+auth_proxies.txt
+all_proxies.txt
+.env*
+*.db
+*.db-*
+*.sqlite*
+scratch/
+*.bundle
+*.bak*
+__pycache__/
+.pytest_cache/
