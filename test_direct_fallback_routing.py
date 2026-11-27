@@ -2,8 +2,7 @@
 """Unit tests verifying direct routing, round-robin retry cycling, and fallback logic in _resolve_candidates."""
 import json
 import unittest
-import sys
-
+from unittest.mock import patch
 
 from app import forwarder as F
 
@@ -54,7 +53,7 @@ class DirectFallbackRoutingTests(unittest.TestCase):
             attempted.add("custom_0")
 
     def test_three_proxies_fallback_off_cycles_round_robin(self):
-        """Boss's scenario: 3 proxies configured, fallback OFF, 5 retries.
+        """Cycle three dedicated proxies over five retries with fallback off.
         Attempts 1->p1, 2->p2, 3->p3, then 4->p1, 5->p2 (round-robin cycle).
         """
         tgt = {
@@ -101,10 +100,10 @@ class DirectFallbackRoutingTests(unittest.TestCase):
         attempted.add("custom_2")
 
         # Attempt 4 (all 3 dedicated exhausted -> now and only now falls back to free pool)
-        c4 = F._resolve_candidates(tgt, attempted, 3, attempt_idx=3)
-        self.assertNotEqual(c4[0]["id"], "custom_0")
-        self.assertNotEqual(c4[0]["id"], "custom_1")
-        self.assertNotEqual(c4[0]["id"], "custom_2")
+        pooled = {"id": 1, "url": "http://pool.invalid:8080"}
+        with patch.object(F.proxy_pool, "ordered_for_request", return_value=[pooled]):
+            c4 = F._resolve_candidates(tgt, attempted, 3, attempt_idx=3)
+        self.assertEqual(c4, [pooled])
 
     def test_custom_then_direct_priority(self):
         """When priority is [custom_0, direct], attempt 1 uses custom_0 and attempt 2 uses direct."""

@@ -42,14 +42,14 @@ def _seed():
     _db._init(con)
     con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('admin_password',?)", (_ADMIN_PW,))
     con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gateway_key',?)", (_GATEWAY_KEY,))
-    # two endpoints with distinct real keys; ep12 also has spare keys
+    # two endpoints with distinct test keys; ep12 also has spare keys
     con.execute(
         "INSERT INTO endpoints(id,url,api_mode,api_key,extra_keys,priority,is_primary,name) "
         "VALUES(12,'https://agentrouter.org','anthropic_messages',?,?,1,1,'agentrouter')",
         (_EP12_KEY, json.dumps(_EP12_EXTRA)))
     con.execute(
         "INSERT INTO endpoints(id,url,api_mode,api_key,extra_keys,priority,is_primary,name) "
-        "VALUES(7,'https://gorouter.example','anthropic_messages',?,'[]',2,0,'gorouter')",
+        "VALUES(7,'https://backup.example','anthropic_messages',?,'[]',2,0,'backup')",
         (_EP7_KEY,))
     con.commit()
     con.close()

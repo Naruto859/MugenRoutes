@@ -12,6 +12,7 @@ import time
 import sqlite3
 import threading
 from .log_safety import sanitize_log_fields, validate_api_key_preview
+from .proxy_urls import is_webshare_proxy
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.getenv("GATEWAY_DATA_DIR") or os.path.join(BASE, "data")
@@ -27,9 +28,9 @@ _PROXY_COLS = {
     "fail_count", "success_count", "last_used", "last_checked", "note", "provider",
 }
 
-_ORDINARY_PROXY_SQL = ("COALESCE(provider,'') != 'webshare' AND "
-                       "lower(COALESCE(label,'')) NOT LIKE '%webshare%' AND "
-                       "lower(url) NOT LIKE '%webshare.io%'")
+_ORDINARY_PROXY_SQL = "is_webshare_proxy(url, provider, label)=0"
+_RECOVERABLE_WEBSHARE_SQL = ("status IN ('unknown','unhealthy') OR "
+                            "(status='banned' AND (note='waf' OR note LIKE 'WAF challenge (HTTP %'))")
 
 DEFAULT_SETTINGS = {
     "github_fetcher_enabled": "0",
@@ -110,12 +111,7 @@ DEFAULT_SETTINGS = {
     "keepalive_idle": "15",                       # seconds idle before first probe
     "keepalive_intvl": "3",                       # seconds between probes
     "keepalive_cnt": "200",                       # probe count (idle + intvl*cnt = total coverage)
-    # --- routing-fix toggles (Ciel, 2026-09-02) ---------------------------------
-    # Boss's requirement: "mujhe har cheez ka toggle chahiye, dynamic hona
-    # chahiye". Each fix below changed how a failure is CLASSIFIED, so each one
-    # gets its own switch  -  default ON (the measured-correct behaviour), set to
-    # "0" to fall back to the old behaviour without editing or redeploying code.
-    # Read live per request, so a toggle takes effect with no restart.
+    # Failure classification switches are read on each request.
     "fx_status_over_contenttype": "1",             # trust the HTTP status when an upstream
                                                    # returns 400 with content-type
                                                    # text/event-stream (new-api does this).
@@ -157,28 +153,15 @@ DEFAULT_SETTINGS = {
     "fx_reject_empty_2xx": "1",
     # When the SAME stream verdict (incomplete/truncated/empty-stream) repeats on
     # N DIFFERENT exit IPs for one endpoint, stop calling it a proxy fault and move
-    # to the next provider. Measured 2026-09-04: justwoker cut its 200-streams on
-    # all 4 of its proxies, then gorouter did the same on all 4  -  8 attempts and
-    # ~300s before the third provider was even tried, and the client only ever saw
-    # the LAST provider's 403. 0 = off (old behaviour, burn every proxy).
+    # to the next provider. Set fx_stream_fault_is_endpoint to 0 to keep trying
+    # configured proxies until the retry budget is exhausted.
     "fx_stream_fault_is_endpoint": "1",
     "stream_fault_threshold": "2",
-    # Translate the request/response between OpenAI's chat-completions shape and
-    # Anthropic's messages shape when the client and the endpoint speak different
-    # dialects. Before this, `_target_url` rewrote the PATH and `_target_headers`
-    # swapped the AUTH, but the BODY went upstream verbatim  -  so a mismatched
-    # endpoint could only ever answer 400, and the request looked like a routing
-    # failure. It also unlocks a route that is reachable when the other is not:
-    # measured 2026-09-05, provider-1.example.com answers /v1/messages 200 in 1.4s
-    # while its /v1/chat/completions is Cloudflare-blocked (403 direct, 0 of 3
-    # free proxies, scrape.do ROTATION_FAILED). 0 = old verbatim behaviour.
+    # Adapt requests and responses when client and endpoint dialects differ.
     "fx_translate_format": "1",
     # 1 = upstream streaming SSE; 0 = non-streaming assembly
     "fx_upstream_streaming": "1",
-    # Translate non-English natural-language fields to English before calling THIS
-    # endpoint. OFF globally by default: explicitly enable it only for providers
-    # whose language gate rejects non-English input. Tool ids, arguments, URLs,
-    # code and JSON remain byte-exact.
+    # Transliterate Devanagari to Latin text on supported routing paths.
     "fx_translate_language": "0",
 }
 
@@ -261,6 +244,11 @@ def conn():
 
 
 def _init(c):
+    c.create_function(
+        "is_webshare_proxy", 3,
+        lambda url, provider, label: int(is_webshare_proxy({"url": url, "provider": provider, "label": label})),
+        deterministic=True,
+    )
     c.execute("PRAGMA foreign_keys=ON")
     c.executescript(
         """
@@ -288,6 +276,9 @@ def _init(c):
             account  TEXT NOT NULL,
             url      TEXT NOT NULL REFERENCES proxies(url) ON DELETE CASCADE,
             PRIMARY KEY (account, url)
+        );
+        CREATE TABLE IF NOT EXISTS webshare_inventory_snapshots (
+            account TEXT NOT NULL PRIMARY KEY
         );
         CREATE TABLE IF NOT EXISTS keywords (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -449,24 +440,15 @@ def _init(c):
         # rather than abandoning the provider.
         c.execute("ALTER TABLE endpoints ADD COLUMN extra_keys TEXT DEFAULT '[]'")
     if "fx_flags" not in ecols:
-        # Per-endpoint failure-diagnosis overrides as a JSON object, e.g.
-        # {"fx_size_refusal_stop": "0"}. Boss's point (2026-09-02): these describe
-        # how a PARTICULAR provider's failures should be read, so they belong to
-        # the endpoint, not to the global proxy settings. A premium/official
-        # endpoint wants fewer restrictions than a free relay. Empty = inherit
-        # Empty = inherit every rule from the global settings row.
+        # Per-endpoint failure diagnosis overrides as a JSON object.
+        # An empty value inherits the global defaults.
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_flags TEXT DEFAULT ''")
     if "fx_upstream_streaming" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_upstream_streaming INTEGER DEFAULT 1")
 
     _drop_endpoint_url_unique(c)
 
-    # The rebuild above recreates `endpoints` from _ENDPOINTS_DDL and copies only the
-    # columns both versions share, so a column added by ALTER *before* the rebuild is
-    # dropped again on the way through. Measured 2026-09-02 on the staging gateway:
-    # fx_flags was ALTERed in, then silently lost, and every per-endpoint toggle
-    # override became impossible to save while the UI happily displayed them.
-    # Re-assert after the rebuild; ALTER is a no-op when the column already exists.
+    # The rebuild copies shared columns. Add missing columns after it completes.
     ecols = [r[1] for r in c.execute("PRAGMA table_info(endpoints)").fetchall()]
     if "fx_flags" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_flags TEXT DEFAULT ''")
@@ -792,26 +774,43 @@ def get_proxy(pid):
 
 
 def get_webshare_proxies(account=None):
-    """Only verified, enabled Webshare exits; ordinary routes exclude this inventory."""
-    with _lock:
-        scope = " AND url IN (SELECT url FROM webshare_inventory WHERE account=?)" if account else ""
-        rows = conn().execute(
-            "SELECT * FROM proxies WHERE enabled=1 AND status='ok' AND "
-            "(provider='webshare' OR lower(label) LIKE '%webshare%' OR "
-            "url LIKE '%://%.webshare.io:%' OR url LIKE '%@%.webshare.io:%') "
-            + scope + " ORDER BY latency_ms, id", (account,) if account else (),
+    """Return enabled exits, recovering old health verdicts on provider inventory."""
+    scope = " AND url IN (SELECT url FROM webshare_inventory WHERE account=?)" if account else ""
+    params = (account,) if account else ()
+    base = "SELECT * FROM proxies WHERE enabled=1 AND NOT (" + _ORDINARY_PROXY_SQL + ")"
+    order = " ORDER BY latency_ms, id"
+    with _lock, conn() as c:
+        rows = c.execute(
+            base + " AND (status='ok' OR ((" + _RECOVERABLE_WEBSHARE_SQL
+            + ") AND url IN (SELECT url FROM webshare_inventory)))" + scope + order, params,
         ).fetchall()
+        if any(row["status"] != "ok" for row in rows):
+            _recover_webshare_inventory(c, account)
+            rows = c.execute(base + " AND status='ok'" + scope + order, params).fetchall()
     return [dict(row) for row in rows]
 
 
 def has_webshare_inventory(account):
+    """An imported provider snapshot may be empty."""
     with _lock:
-        return conn().execute("SELECT 1 FROM webshare_inventory WHERE account=? LIMIT 1",
-                              (account,)).fetchone() is not None
+        return conn().execute(
+            "SELECT 1 FROM webshare_inventory_snapshots WHERE account=? UNION ALL "
+            "SELECT 1 FROM webshare_inventory WHERE account=? LIMIT 1", (account, account),
+        ).fetchone() is not None
+
+
+def _recover_webshare_inventory(c, account):
+    scope = " WHERE account=?" if account else ""
+    c.execute(
+        "UPDATE proxies SET status='ok', fail_count=0, note='' WHERE enabled=1 AND ("
+        + _RECOVERABLE_WEBSHARE_SQL
+        + ") AND url IN (SELECT url FROM webshare_inventory" + scope + ")",
+        (account,) if account else (),
+    )
 
 
 def upsert_webshare_inventory(proxies, account=""):
-    """Commit a provider's current inventory while retaining local disable/health state."""
+    """Commit current provider inventory and clear stale health verdicts on live exits."""
     with _lock, conn() as c:
         c.executemany(
             "INSERT INTO proxies(url, label, ptype, provider, status, exit_ip) "
@@ -821,15 +820,28 @@ def upsert_webshare_inventory(proxies, account=""):
             [(proxy["url"], proxy["exit_ip"]) for proxy in proxies],
         )
         if account:
+            c.execute("INSERT OR IGNORE INTO webshare_inventory_snapshots(account) VALUES (?)", (account,))
             old = {row[0] for row in c.execute("SELECT url FROM webshare_inventory WHERE account=?", (account,))}
             current = {proxy["url"] for proxy in proxies}
             c.executemany("INSERT OR IGNORE INTO webshare_inventory(account, url) VALUES (?, ?)",
                           [(account, url) for url in current - old])
             c.executemany("DELETE FROM webshare_inventory WHERE account=? AND url=?",
                           [(account, url) for url in old - current])
-            c.executemany("UPDATE proxies SET status='webshare_stale' WHERE url=? AND status='ok' "
+            c.executemany("UPDATE proxies SET status='webshare_stale' WHERE url=? "
+                          "AND (status='ok' OR " + _RECOVERABLE_WEBSHARE_SQL + ") "
                           "AND NOT EXISTS (SELECT 1 FROM webshare_inventory WHERE url=proxies.url)",
                           [(url,) for url in old - current])
+            _recover_webshare_inventory(c, account)
+
+
+def record_webshare_success(pid, latency_ms=0):
+    with _lock, conn() as c:
+        c.execute(
+            "UPDATE proxies SET success_count=COALESCE(success_count,0)+1, last_used=?, "
+            "latency_ms=COALESCE(NULLIF(?,0),latency_ms) "
+            "WHERE id=? AND enabled=1 AND status='ok' AND NOT (" + _ORDINARY_PROXY_SQL + ")",
+            (time.time(), latency_ms, pid),
+        )
 
 
 def add_proxy(url, label="", ptype="http"):
@@ -869,15 +881,16 @@ def enabled_proxy_ids(ids):
         )}
 
 
-def update_proxy(pid, **fields):
+def update_proxy(pid, *, ordinary_only=False, **fields):
     fields = {k: v for k, v in fields.items() if k in _PROXY_COLS}
     if not fields:
         return
     cols = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values()) + [pid]
+    scope = " AND " + _ORDINARY_PROXY_SQL if ordinary_only else ""
     with _lock:
         c = conn()
-        c.execute(f"UPDATE proxies SET {cols} WHERE id=?", vals)
+        c.execute(f"UPDATE proxies SET {cols} WHERE id=?" + scope, vals)
         c.commit()
 
 

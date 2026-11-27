@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""T1: translation_endpoints table + endpoints.translation_config column + CRUD.
-
-Boss requirement 2026-09-14: custom LLM translation backends, orderable per
-endpoint (drag), Google as one backend among them. This is the DB layer.
-"""
+"""Test storage for translation backends and per-endpoint backend ordering."""
 import json, os, sqlite3, sys, tempfile, unittest
 
 
 
 
 def fresh_db():
-    """Point app.db at a scratch DATA_DIR via monkeypatching module globals.
-
-    DATA_DIR/DB_PATH are computed from __file__ at import time (BASE = repo
-    root), so setting an env var does nothing \u2014 patch the globals directly,
-    like the gateway's own sandbox tests do.
-    """
+    """Point the loaded database module at a temporary directory."""
     tmp = tempfile.mkdtemp(prefix="txdb_")
     import importlib
     import app.db as db

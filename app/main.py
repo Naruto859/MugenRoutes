@@ -31,7 +31,7 @@ async def _auto_health_loop():
                     continue
                 try:
                     res = await proxy_pool.health_check(p["url"], endpoint)
-                    db.update_proxy(p["id"], status=res["status"],
+                    db.update_proxy(p["id"], ordinary_only=True, status=res["status"],
                                     exit_ip=res.get("exit_ip", ""),
                                     latency_ms=res.get("latency_ms", 0),
                                     last_checked=time.time(),
@@ -980,7 +980,7 @@ async def proxy_test(payload: dict, x_admin_token: str = Header(default="")):
         raise HTTPException(400, "no proxy url")
     res = await proxy_pool.health_check(url, endpoint)
     if payload.get("id"):
-        db.update_proxy(payload["id"], status=res["status"], exit_ip=res["exit_ip"],
+        db.update_proxy(payload["id"], ordinary_only=True, status=res["status"], exit_ip=res["exit_ip"],
                         latency_ms=res["latency_ms"], last_checked=time.time(),
                         note=res["detail"])
     return res

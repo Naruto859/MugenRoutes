@@ -57,6 +57,12 @@ _DED_COOLDOWN = {}
 _DED_COOLDOWN_MARKERS = ("connecterror", "connecttimeout", "connectionerror",
                          "proxyerror", "connect-failed")
 
+_WEBSHARE_TRANSPORT_ERRORS = (
+    httpx.NetworkError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout,
+    httpx.ProxyError, httpx.RemoteProtocolError,
+)
+_WAF_SNIFF_BYTES = 600
+
 
 def _ded_cooldown_sec():
     try:
@@ -207,9 +213,7 @@ def _get_dedicated_candidates(tgt, max_needed):
         if not isinstance(p_id, str):
             continue
         if p_id == "direct":
-            # Explicit no-proxy exit for endpoints that answer direct from this
-            # VPS (camel-hub does; some hosts CF-block it  -  those just don't
-            # list 'direct'). Tried in priority order like any dedicated proxy.
+            # Try explicitly configured direct routes in proxy priority order.
             candidates.append({"id": "__direct__", "url": ""})
         elif p_id == "scrape.do" and scrape_token:
             candidates.append({"id": "scrape", "url": f"http://{scrape_token}&customHeaders=true:@proxy.scrape.do:8080"})
@@ -288,29 +292,28 @@ async def _route_candidates(tgt, attempted_pids, max_needed, attempt_idx=None,
     switched = (route_state.get("endpoint") == endpoint and route_state.get("key")
                 and route_state["key"] != fingerprint)
     auto = webshare.enabled(tgt.get("webshare_auto_switch_on_key_change"))
+    avoid_ip = route_state.get("exit_ip") if switched else None
     if auto and tgt.get("id") and "daily_key_reset_ist" in tgt and not switched and route_state.get("key") != fingerprint:
         saved, _ = db.endpoint_key_state(tgt["id"], time.time())
         if saved.get("provider_scope") == webshare.provider_scope_id(tgt) and saved.get("routed_hash") != fingerprint:
-            switched = bool(saved.get("exit_ip"))
-            if switched:
-                route_state["exit_ip"] = saved["exit_ip"]
+            avoid_ip = saved.get("exit_ip")
+            switched = bool(avoid_ip)
     tgt.pop("_webshare_error", None)
     try:
         selected = await webshare.candidates_for_key(
             tgt, api_key, excluded_ids=attempted_pids,
-            avoid_ip=route_state.get("exit_ip") if switched and auto else None)
+            avoid_ip=avoid_ip if auto else None)
+    except webshare.WebshareUnavailableError as exc:
+        tgt["_webshare_error"] = str(exc)
+        if switched and auto:
+            return []
+        selected = []
     except webshare.WebshareRoutingError as exc:
         tgt["_webshare_error"] = str(exc)
         return []
     routing_tgt = dict(tgt, _webshare_candidates=selected)
-    if switched and auto:
-        try:
-            priority = json.loads(tgt.get("proxy_priority") or "[]")
-        except (TypeError, ValueError):
-            priority = []
-        priority = priority if isinstance(priority, list) else []
-        routing_tgt["proxy_priority"] = json.dumps(["webshare"] + [p for p in priority if p != "webshare"])
-    candidates = _resolve_candidates(routing_tgt, attempted_pids, max_needed, attempt_idx=attempt_idx)
+    candidates = (selected if switched and auto
+                  else _resolve_candidates(routing_tgt, attempted_pids, max_needed, attempt_idx=attempt_idx))
     if candidates and webshare.is_webshare_proxy(candidates[0]):
         route_state.update(endpoint=endpoint, key=fingerprint, exit_ip=candidates[0].get("exit_ip"))
         if persist_exit and auto and tgt.get("id") and "daily_key_reset_ist" in tgt:
@@ -464,47 +467,93 @@ def _race_used(candidates, hedge_id, attempted_pids=None):
         if attempted_pids is not None:
             attempted_pids.add(candidates[0]["id"])
         return candidates[0]["url"]
-    by_url = {c["url"]: c["id"] for c in candidates}
+    by_url = {c["url"]: c for c in candidates}
     for furl in outcome.get("failed", []):
-        fid = by_url.get(furl)
-        if fid is None:
+        failed = by_url.get(furl)
+        if failed is None:
             continue
-        if isinstance(fid, int):
+        fid = failed["id"]
+        if isinstance(fid, int) and not webshare.is_webshare_proxy(failed):
             proxy_pool.mark_bad(fid, "connect-failed")
         if attempted_pids is not None:
             attempted_pids.add(fid)
     used = outcome.get("winner") or candidates[0]["url"]
     if attempted_pids is not None:
-        wid = by_url.get(used)
-        if wid is not None:
-            attempted_pids.add(wid)
+        winner = by_url.get(used)
+        if winner is not None:
+            attempted_pids.add(winner["id"])
     return used
 
 
-def _pid_for(candidates, used_url):
-    return next((c["id"] for c in candidates if c["url"] == used_url), None)
+def _used_candidate(candidates, used_url):
+    return next((c for c in candidates if c["url"] == used_url), {})
+
+
+def _note_webshare_outcome(candidates, used_url, response=None, error=None):
+    candidate = _used_candidate(candidates, used_url)
+    if webshare.is_webshare_proxy(candidate):
+        if (isinstance(error, _WEBSHARE_TRANSPORT_ERRORS)
+                and (response is None or response.is_success)):
+            webshare.note_transport_failure(candidate["id"])
+        elif response is not None:
+            webshare.note_transport_response(candidate["id"])
+
+
+async def _buffered_proxy_request(client, candidates, method, url, **kwargs):
+    """Retain Webshare rejection status and WAF evidence if reading the body fails."""
+    if not candidates or not webshare.is_webshare_proxy(candidates[0]):
+        if method == "POST":
+            return await client.post(url, **kwargs)
+        return await client.request(method, url, **kwargs)
+
+    response = error = None
+    body = bytearray()
+    try:
+        async with client.stream(method, url, **kwargs) as response:
+            if not response.is_error:
+                await response.aread()
+                return response
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+    except httpx.RequestError as exc:
+        error = exc
+        if response is None or not response.is_error:
+            raise
+    finally:
+        _note_webshare_outcome(candidates, candidates[0]["url"], response, error)
+
+    headers = httpx.Headers(response.headers)
+    for name in ("content-encoding", "content-length", "transfer-encoding"):
+        headers.pop(name, None)
+    if error is not None:
+        return httpx.Response(response.status_code, headers=headers, content=b"",
+                              extensions={"waf_body_prefix": bytes(body[:_WAF_SNIFF_BYTES])})
+    return httpx.Response(response.status_code, headers=headers, content=bytes(body))
 
 
 def _mark_used_good(candidates, used_url, ms=None):
-    pid = _pid_for(candidates, used_url)
-    if isinstance(pid, int):
+    candidate = _used_candidate(candidates, used_url)
+    pid = candidate.get("id")
+    if webshare.is_webshare_proxy(candidate):
+        if isinstance(pid, int):
+            db.record_webshare_success(pid, ms or 0)
+    elif isinstance(pid, int):
         if ms is None:
             proxy_pool.mark_good(pid)
         else:
             proxy_pool.mark_good(pid, ms)
     else:
-        if isinstance(pid, str) and pid.startswith("legacy_webshare:"):
-            webshare.mark_legacy_good(pid)
         note_dedicated_success(pid)
 
 
 def _mark_used_bad(candidates, used_url, reason):
-    pid = _pid_for(candidates, used_url)
+    candidate = _used_candidate(candidates, used_url)
+    pid = candidate.get("id")
+    if webshare.is_webshare_proxy(candidate):
+        return
     if isinstance(pid, int):
         proxy_pool.mark_bad(pid, reason)
     else:
-        if isinstance(pid, str) and pid.startswith("legacy_webshare:"):
-            webshare.mark_legacy_bad(pid)
         # Dedicated proxies have no DB row, so their only health memory is the cooldown.
         note_dedicated_failure(pid, reason)
 
@@ -533,24 +582,8 @@ _PROXY_LOCAL_MARKERS = (
     "sslerror", "timeoutexception",
 )
 
-# A SUBSET of the above that CANNOT be the exit IP's fault when it repeats across
-# DIFFERENT exit IPs (operator, 2026-09-05  -  this is operator's "credit to tha, phir sab
-# fail kyun hua" root cause).
-#
-# Measured on 2026-09-04 18:16-18:39: provider-1.example.com returned HTTP 200 SSE
-# streams that ended with no `message_stop` on ALL FOUR of its proxies in turn
-# (OPPO, the another relay, POCO, scrape.do), then provider-2.example.com did exactly the
-# same on all four. Four unrelated exit IPs producing one identical verdict is
-# the upstream's own behaviour  -  the provider was cutting streams mid-generation.
-# But `_proxy_local()` classified each one as a transport fault, so the endpoint
-# was never blamed and the router dutifully spent every proxy it had: 8 attempts
-# and ~300 SECONDS before it even reached the third provider. The client then saw
-# tabitoken's 403 (out of credit) and operator reasonably concluded "the credit story
-# does not add up"  -  it did not, because the 403 was the last domino, not the
-# first.
-#
-# A CONNECT-level failure is deliberately NOT here: a switched-off phone really
-# is proxy-local, and rotating away from it is correct.
+# Repeating these stream failures across distinct exits can indicate an upstream
+# problem. CONNECT failures still apply to the individual proxy.
 _UPSTREAM_STREAM_MARKERS = ("incomplete", "truncated", "empty-stream", "non-sse")
 
 
@@ -588,21 +621,8 @@ def _skip_backoff(detail):
     return any(m in d for m in _PROXY_LOCAL_MARKERS)
 
 
-# Markers that identify a refusal caused by THE REQUEST'S SIZE. Retrying such a
-# request on another PROXY or another KEY of the SAME provider cannot succeed  -
-# identical bytes reach the identical tokenizer, so the verdict is identical.
-# Failing over to a DIFFERENT provider is still worth doing: ceilings and
-# tokenizers differ (measured: the same 1,025 KB body was 1.06M tokens and
-# refused by provider-1.example.com, but 288,753 tokens and accepted by
-# provider-3.example.com).
-#
-# Measured on 2026-09-02 why this matters: one oversized Claude Code turn burned
-# 15 upstream attempts across 5 providers and 378 SECONDS of wall clock, most of
-# it re-sending the same payload through fresh proxies for a provider that had
-# already given its size verdict on attempt 1. Worst observed: 465 s / 23
-# attempts. The client saw only keepalive pings throughout, which is why
-# /compact appeared to "do nothing"  -  Claude Code never learned the context was
-# full, it just waited.
+# Apply size refusals to the current provider. Other providers may use
+# different limits and tokenizers.
 _REQUEST_FATAL_MARKERS = (
     "context window is full",
     "\u8bf7\u7cbe\u7b80\u5bf9\u8bdd\u5386\u53f2",              # new-api: "please condense the conversation history"
@@ -617,23 +637,9 @@ _REQUEST_FATAL_MARKERS = (
 
 
 def _fx(key, tgt=None, default="1"):
-    """Is routing-fix `key` enabled \u2014 for THIS endpoint?
+    """Resolve a routing flag using endpoint overrides, global settings, and defaults.
 
-    Boss's correction (2026-09-02): "ye toggles endpoint settings ke andar hona
-    chahiye, na ki proxy settings ke andar \u2014 kyunki wo endpoint ki settings hai
-    na?" He is right: every one of these rules describes how a PARTICULAR
-    provider's failures should be read, so a single global switch is the wrong
-    shape. His example is the deciding one \u2014 an official/premium endpoint should
-    get *fewer* restrictions than a free relay, and a long real conversation on
-    it can legitimately repeat itself a lot.
-
-    Resolution order:
-      1. this endpoint's own `fx_flags` JSON (only non-default values are stored)
-      2. the global `settings` row, which acts as the fleet-wide default
-      3. `default` \u2014 ON, the measured-correct behaviour
-
-    Read per call: `db.get_setting` is an indexed lookup and a toggle must take
-    effect without restarting the gateway.
+    Settings changes take effect without restarting the gateway.
     """
     if isinstance(tgt, dict):
         if key in tgt and tgt.get(key) is not None and tgt.get(key) != "":
@@ -657,18 +663,7 @@ def _fx(key, tgt=None, default="1"):
 
 
 def _request_fatal(status, text, tgt=None):
-    """Reason string when this refusal is about the REQUEST's size, else None.
-
-    Correction (measured 2026-09-02, my first version of this was wrong): a size
-    refusal is NOT hopeless across providers. The identical 1,025 KB body was
-    refused by provider-1.example.com as "context window is full" and accepted by
-    provider-3.example.com, which counted it as only 288,753 input tokens \u2014 a 3.6x
-    difference in tokenizer/ceiling for the same bytes. So this classifier must
-    only stop the retries that are provably pointless \u2014 another PROXY or another
-    KEY for the SAME provider, which re-sends identical bytes to the identical
-    tokenizer \u2014 and must still allow failover to the NEXT provider, which may
-    well accept it.
-    """
+    """Return a size refusal marker so routing can advance to another provider."""
     if status not in (400, 413, 422):
         return None
     if not _fx("fx_size_refusal_stop", tgt):
@@ -683,23 +678,8 @@ def _request_fatal(status, text, tgt=None):
 def _match_failover(keywords, status, body_text, tgt=None):
     """Does this refusal match an operator failover rule?
 
-    Replaces a bare `any(x in err_str for x in kws)` substring test where
-    `err_str` was the status code CONCATENATED WITH THE RESPONSE BODY. Because the
-    default rule lists are numeric ("500,501,502,503,504,524,401,403"), any digit
-    run inside the body matched them \u2014 and new-api upstreams embed a long numeric
-    request id in every error, e.g.
-
-        (request id: 202609011959144518501558268d9d65byLqCso)
-                                  ^^^^  contains "501"
-
-    Verified on the live log: 1 of 3 recorded context-full 400s contained such a
-    token, so an identical error was classified as a PROXY fault on one request
-    and an ENDPOINT fault on the next. That is exactly the "sometimes it retries,
-    sometimes it switches, and the log never says why" behaviour Boss reported \u2014
-    it was never random, it depended on the digits in the upstream's request id.
-
-    Numeric keywords are therefore matched against the HTTP STATUS ONLY;
-    non-numeric keywords are matched against the body, case-insensitively.
+    Compare numeric keywords with the HTTP status so digits in request IDs
+    cannot trigger a rule. Compare text keywords with the body case-insensitively.
 
     Toggle `fx_status_only_keywords` restores the old body-wide substring match.
     """
@@ -720,32 +700,9 @@ def _match_failover(keywords, status, body_text, tgt=None):
 
 
 def _proxy_local(detail, tgt=None):
-    """True when this failure happened in OUR transport, not at the provider.
+    """Classify failures that should use the proxy retry budget.
 
-    WAF pages, ConnectError, ReadError, ProxyError, truncated/incomplete streams
-    \u2014 these describe the exit IP we borrowed, and say nothing about whether the
-    provider is healthy. The right response is a different proxy, not a different
-    provider.
-
-    Why this matters (measured 2026-09-02): the failover ladder ended in a bare
-    `else: consecutive_5xx += 1`, so every one of these transport faults counted
-    as a strike AGAINST the endpoint. On Boss's gateway `failover_5xx_threshold`
-    is **2**, so two unlucky proxies retired a perfectly good provider \u2014 and
-    `max_retries=15` was never reached. A real trace of one large request:
-
-        att 1  justwoker  WAF via 192.0.2.200      -> strike 1
-        att 2  justwoker  502 via scrape.do         -> (matched proxy rule, ok)
-        att 3  justwoker  ConnectError via 8.211\u2026   -> strike 2 -> ABANDONED
-        att 4  gorouter   WAF \u2026                     -> strike 1
-        att 6  gorouter   ReadError \u2026               -> strike 2 -> ABANDONED
-        att 7  agentrouter                          -> 200 OK
-
-    Three providers were walked and two written off, none of which had done
-    anything wrong. That is Boss's "kabhi max retry karta hai, kabhi switch kar
-    deta hai, aur logs mein kyun nahi dikhta" \u2014 the reason was never logged
-    because the code never knew it was making a decision.
-
-    Toggle `fx_proxy_not_endpoint` turns this attribution off.
+    The fx_proxy_not_endpoint flag controls this classification.
     """
     if not _fx("fx_proxy_not_endpoint", tgt):
         return False
@@ -837,19 +794,6 @@ def _build_upstream_headers(request, upstream_key, kind):
 
 def _is_waf(resp_headers, sniff=b"", status=None, tgt=None):
     """Does this response look like a WAF/bot-challenge page?
-
-    Boss pushed back on this (2026-09-02): "mera mobile IP residential hai, usme
-    Cloudflare nahi aata" \u2014 yet the log was full of `WAF via
-    http://192.0.2.200:8888`. He was right. Direct tests through that exact
-    proxy returned `application/json` 200 three times (500 B, 293 KB, 1,025 KB),
-    each with `server: cloudflare` \u2014 Cloudflare fronting the provider is normal
-    and is NOT a challenge.
-
-    The old rule was `"text/html" in content-type -> WAF`, which also catches an
-    nginx 502/413 error PAGE, a captive-portal page from a flaky phone network,
-    and any provider that returns HTML for an ordinary error. Those are transport
-    or endpoint faults, not bot challenges, so the "WAF" label buried the real
-    cause in every log row it touched.
 
     Strict rules now:
       * a known challenge fingerprint in the body -> WAF, whatever the status;
@@ -1132,13 +1076,6 @@ def _mutate_body(body_bytes, want_stream=None, model_override=None):
 # So an Anthropic-shaped body arriving at an OpenAI-mode endpoint was rejected by
 # the upstream's own validator, and the failure looked like a routing fault.
 #
-# Why this matters here specifically (measured 2026-09-05): on provider-1.example.com
-# the two routes are NOT equally reachable from this box  -  `/v1/chat/completions`
-# is Cloudflare-blocked (403 direct, 0/3 via free proxies, scrape.do
-# ROTATION_FAILED) while `/v1/messages` answers 200 in 1.4s with the same key.
-# Translation turns that from "this endpoint is dead for this client" into "send
-# it down the route that actually works".
-#
 # Shape rules:
 #   * The CLIENT shape is decided by the inbound path (`kind`).
 #   * The ENDPOINT shape is `tgt["mode"]`.
@@ -1156,13 +1093,7 @@ def _tgt_kind(tgt):
 
 
 def _dialect_eligible_targets(targets, client_kind, format_translation_on=True):
-    """Order targets for a client dialect with PRIMARY ALWAYS FIRST (Boss, 2026-09-15).
-
-    Boss's rule, in his words: "jo primary set hai wo primary rehna chahiye \u2014
-    wo open hai ya nahi usse fark nahi padta... native nahi jayega, hamesha jo
-    primary hai wo primary hai". And for the fallthrough: "primary agar fail ho
-    jaye to wo pehle anthropic wale ko try karega... lekin agar saara OpenAI
-    fail ho gaya" (then the other dialects).
+    """Order targets with the eligible primary endpoint first.
 
     Hierarchy, in order:
       1. the operator's PRIMARY endpoint \u2014 first regardless of its dialect
@@ -1199,11 +1130,7 @@ def _dialect_eligible_targets(targets, client_kind, format_translation_on=True):
 def _xlate_on(client_kind, tgt):
     """Should this request be translated for THIS target?
 
-    Format translation is a FLEET-WIDE switch (Boss, 2026-09-12): "vo poore
-    endpoints pe apply hona chahiye, isliye vo bahar mein rehna chahiye". A
-    client dialect is a property of the client, not of one provider, so a
-    per-endpoint override here only created two places to look when a Codex
-    request got rejected. Read from the global `settings` row only.
+    Read the global format translation setting for every endpoint.
     """
     return (_tgt_kind(tgt) != client_kind) and db.get_setting("fx_translate_format", "1") != "0"
 
@@ -1730,16 +1657,16 @@ async def _consume_assemble(candidates, url, headers, body, timeout, kind,
     ("retry", reason, used_url). `used_url` is the proxy that actually carried the
     request, which with hedging is not necessarily candidates[0].
     """
-    # Health attribution goes through _race_used(), which asks the hedger which
-    # proxy actually won the race, and _mark_used_good/bad, which guard on the id
-    # being a pooled int  -  a dedicated proxy's id is a string ("scrape",
-    # "custom_0") and would silently no-op a `WHERE id=?` update.
+    # Resolve the proxy that carried the attempt before recording its health.
     hedge_id = _new_hedge_id(candidates)
+    response = transport_error = None
+    used = candidates[0]["url"]
     try:
         async with _build_client(candidates, timeout, hedge_id) as client:
             if on_attempt is not None:
                 on_attempt()
             async with client.stream("POST", url, headers=headers, content=body) as r:
+                response = r
                 ct = r.headers.get("content-type", "")
                 used = _race_used(candidates, hedge_id, attempted_pids)
                 if _is_waf(r.headers, status=r.status_code):
@@ -1814,11 +1741,15 @@ async def _consume_assemble(candidates, url, headers, body, timeout, kind,
                 return ("respond", 200, "application/json",
                         json.dumps(obj, ensure_ascii=False).encode("utf-8"), used)
     except Exception as e:
+        transport_error = e
         # We may have died before reading the race outcome  -  resolve it now so the
         # failed CONNECTs still get recorded.
-        used = _race_used(candidates, hedge_id, attempted_pids)
+        if response is None:
+            used = _race_used(candidates, hedge_id, attempted_pids)
         _mark_used_bad(candidates, used, type(e).__name__)
         return ("retry", f"{type(e).__name__}", used)
+    finally:
+        _note_webshare_outcome(candidates, used, response, transport_error)
 
 
 async def test_endpoint(url, api_mode, api_key, model, message, history=None, max_tokens=None,
@@ -1930,7 +1861,7 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
                       else _build_client([p], admin_to))
             async with client:
                 key_preview = mask_api_key_prefix(api_key)
-                r = await client.post(full, headers=headers, content=payload)
+                r = await _buffered_proxy_request(client, [p], "POST", full, headers=headers, content=payload)
                 ms = int((time.time() - t0) * 1000)
                 if 200 <= r.status_code < 300:
                     try:
@@ -1969,7 +1900,10 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
                 # depends on WHO answered: an Aliyun WAF block page means this exit IP
                 # is refused, so rotate; a JSON API error means the endpoint refused
                 # the request itself and a different IP will not help.
-                waf = _is_waf(r.headers, r.content[:600], status=r.status_code)
+                sniff = r.content[:_WAF_SNIFF_BYTES]
+                if webshare.is_webshare_proxy(p):
+                    sniff = r.extensions.get("waf_body_prefix", sniff)
+                waf = _is_waf(r.headers, sniff, status=r.status_code)
                 if waf:
                     detail = f"WAF block ({r.status_code}) \u2014 this exit IP is refused by the endpoint's firewall"
                     last_status = r.status_code
@@ -2041,7 +1975,8 @@ async def _count_tokens(body, settings, request, record_attempt=None):
             async with _build_client(candidates, httpx.Timeout(15)) as client:
                 if record_attempt is not None:
                     record_attempt(key)
-                response = await client.post(url, headers=headers, content=raw)
+                response = await _buffered_proxy_request(client, candidates, "POST", url,
+                                                         headers=headers, content=raw)
             result = response.json()
             if (response.is_success and isinstance(result, dict)
                     and type(result.get("input_tokens")) is int and result["input_tokens"] >= 0):
@@ -2220,6 +2155,7 @@ async def forward(request, path):
             hdrs = _target_headers(request, tgt, info_key)
             t_info = time.time()
             info_proxy = "direct"
+            candidates = []
             try:
                 info_timeout = httpx.Timeout(connect=conn_to, read=30.0, write=30.0, pool=10.0)
                 if webshare.enabled(tgt.get("use_webshare_proxy")):
@@ -2232,7 +2168,8 @@ async def forward(request, path):
                     info_client = httpx.AsyncClient(timeout=info_timeout, trust_env=False)
                 async with info_client as c:
                     record_attempt(info_key)
-                    r = await c.request(request.method, url, headers=hdrs, follow_redirects=True)
+                    r = await _buffered_proxy_request(c, candidates, request.method, url,
+                                                     headers=hdrs, follow_redirects=True)
                 raw = redact_response_bytes(r.content, _log_secrets)
                 content_type = r.headers.get("content-type", "application/json")
                 if content_type.split(";", 1)[0].strip().lower() not in ("application/json", "text/plain"):
@@ -2272,39 +2209,8 @@ async def forward(request, path):
         _log_secrets.update(_target.get("keys") or [_target.get("key", "")])
         _log_secrets.add(_target.get("webshare_api_key", ""))
 
-    # ---------- DIALECT ELIGIBILITY / FAIL FAST (operator, 2026-09-06) ----------
-    # operator's rule, in his words: "      OpenAI endpoint add       error
-    #       router, direct"  -  and with the translation toggle ON the
-    # router must instead "Anthropic endpoint       format translate  "
-    # send it.
-    #
-    # An endpoint can serve THIS request when either
-    #   * it already speaks the client's dialect, or
-    #   * the global `fx_translate_format` switch is on, so its body can be translated.
-    # Anything else is a GUARANTEED upstream 400. Sending it anyway is what made
-    # a misconfiguration look like a routing fault: measured on operator before
-    # this gate, one OpenAI-shaped request against 9 anthropic-mode endpoints
-    # burned 13 attempts / 39.6s and reported the LAST provider's `401 Invalid
-    # token`, which names neither the real cause nor the fix.
-    #
-    # So: filter first, and if nothing is left, refuse immediately with a message
-    # that says exactly which knob is wrong. Nothing has been sent upstream yet
-    # and no 200 has been committed, so the client gets a clean, instant error in
-    # milliseconds instead of a timeout  -  for a stream request too, because this
-    # runs before the StreamingResponse is built.
-    #
-    # Ordering (operator, 2026-09-15)  -  PRIMARY ALWAYS FIRST: "jo primary set hai
-    # wo primary rehna chahiye  -  wo open hai ya nahi usse fark nahi padta...
-    # native nahi jayega, hamesha jo primary hai wo primary hai". After the
-    # primary, the remaining NATIVE-dialect endpoints are tried (his words:
-    # "primary agar fail ho jaye to wo pehle anthropic wale ko try karega"),
-    # and only when that whole dialect is exhausted do the translated
-    # endpoints serve ("lekin agar saara OpenAI fail ho gaya" -> then the rest).
-    # See _dialect_eligible_targets for the full hierarchy.
-    #
-    # Scoped to the two CHAT routes on purpose. Informational paths (v1/models,
-    # v1/props ...) are identical in both dialects, so a dialect verdict about them
-    # would be meaningless  -  and refusing them here would break the model picker.
+    # Filter completion routes by dialect before building a streaming response.
+    # Informational routes are shared across dialects.
     _p = (path or "").lower().rstrip("/")
     if targets and (_p.endswith("chat/completions") or _p.endswith("messages")
                     or _p.endswith("responses")):
@@ -2476,40 +2382,19 @@ async def forward(request, path):
                                 # health update and log line below must name it, not
                                 # candidates[0].
                                 used = p["url"]
+                                response = transport_error = None
                                 try:
                                     async with _build_client(candidates, timeout, hedge_id) as client:
                                         record_attempt(active_key)
                                         async with client.stream("POST", url, headers=theaders, content=up_body) as r:
+                                            response = r
                                             used = _race_used(candidates, hedge_id, attempted_pids)
                                             if _is_waf(r.headers, status=r.status_code, tgt=tgt):
                                                 _mark_used_bad(candidates, used, "waf")
                                                 return ("retry", f"WAF via {used}", used)
                                             ct = r.headers.get("content-type", "")
-                                            # ROOT CAUSE FIX (operator, 2026-09-02).
-                                            # This condition used to be
-                                            #   `if r.status_code >= 400 and "text/event-stream" not in ct:`
-                                            # which is wrong: new-api upstreams answer a
-                                            # REJECTED stream request with HTTP 400 but keep
-                                            # `content-type: text/event-stream`, while the body
-                                            # is plain JSON (verified against
-                                            # provider-1.example.com  -  400, ct=text/event-stream,
-                                            # body {"error":{...context window is full...}}).
-                                            # So the guard was false, the JSON error fell
-                                            # through to the SSE assembler, produced no
-                                            # frames, and was reported as
-                                            #   ("retry", "incomplete via <proxy>")
-                                            # i.e. a PROXY fault. Three consequences, all of
-                                            # which operator saw and could not explain:
-                                            #   1. the real reason never reached the log  -  the
-                                            #      note said "incomplete via ...", so no row
-                                            #      ever explained why the endpoint switched;
-                                            #   2. a healthy proxy was marked bad for someone
-                                            #      else's 400, poisoning proxy health;
-                                            #   3. the request kept retrying instead of
-                                            #      surfacing a verdict the client could act on.
-                                            # The status code is authoritative; content-type is
-                                            # only used to decide how to READ the body.
-                                            # Toggle: fx_status_over_contenttype.
+                                            # Some upstreams return JSON errors with an SSE content type.
+                                            # Classify those responses by HTTP status.
                                             if r.status_code >= 400 and (
                                                     _fx("fx_status_over_contenttype", tgt)
                                                     or "text/event-stream" not in ct):
@@ -2691,12 +2576,15 @@ async def forward(request, path):
                                             _mark_used_good(candidates, used, int((time.time() - t0) * 1000))
                                             return ("ok", obj, used)
                                 except Exception as e:
+                                    transport_error = e
                                     # If we failed before the race resolved, resolve it now so
                                     # the failed CONNECTs are still recorded.
-                                    if used == p["url"]:
+                                    if response is None:
                                         used = _race_used(candidates, hedge_id, attempted_pids)
                                     _mark_used_bad(candidates, used, type(e).__name__)
                                     return ("retry", f"{type(e).__name__} via {used}", used)
+                                finally:
+                                    _note_webshare_outcome(candidates, used, response, transport_error)
 
                             task = asyncio.ensure_future(consume())
                             ping_int = float(db.get_setting("keepalive_ping_interval", "10.0") or 10.0)
@@ -2883,14 +2771,7 @@ async def forward(request, path):
                             if not _skip_backoff(detail):
                                 await _retry_backoff(attempts)
                         # finished this target (upstream-rejected or all proxies failed) -> next target
-                        # Record this provider's verdict for the FINAL row (operator,
-                        # 2026-09-05). operator's complaint  -  "sab fail kyun hua, credit
-                        # to tha"  -  was unanswerable because the client-visible row
-                        # named only the LAST provider in the chain (tabitoken 403),
-                        # while the 300 seconds actually burned upstream of it left no
-                        # trace anywhere except scattered intermediate rows. One
-                        # compact chain summary makes the whole cascade readable from
-                        # the single row the dashboard shows by default.
+                        # Include each provider's verdict in the final log row.
                         #
                         # `_tgt_verdict` is set on every break path above; when the
                         # target ran out of proxies instead, say so with the attempt
@@ -2969,12 +2850,7 @@ async def forward(request, path):
                     up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"))
                 else:
                     up_body = _mutate_body(body, want_stream=False, model_override=tgt.get("model_override"))
-                # Speak the endpoint's dialect (see FORMAT TRANSLATION above). This is
-                # the leg that matters most in practice: measured 2026-09-05,
-                # provider-1.example.com serves /v1/messages 200 in 1.4s while its
-                # /v1/chat/completions is Cloudflare-blocked (403 direct, 0/3 via free
-                # proxies), so an OpenAI-shaped client could not reach a provider that
-                # was perfectly healthy on its other route.
+                # Adapt to the upstream endpoint's native request dialect.
                 try:
                     up_body, _xl, _lang_xl = await _prepare_request(
                         up_body, _client_kind, tgt, log=_translator_log)
@@ -3029,6 +2905,7 @@ async def forward(request, path):
                     used_url = p["url"]
                     client = None
                     r = None
+                    transport_error = None
                     try:
                         client = _build_client(candidates, timeout, hedge_id)
                         req = client.build_request("POST", url, headers=theaders, content=up_body)
@@ -3181,6 +3058,8 @@ async def forward(request, path):
                                    ip=client_ip, model=current_model_log, endpoint=tgt["name"], final=True)
                         return
                     except UpstreamStreamError as exc:
+                        # The SSE buffer masks read exceptions in its public error.
+                        transport_error = exc.__context__
                         _ensure_progress(candidates, attempted_pids, pids_before)
                         detail = exc.reason
                         _record_response(tgt, attempts, 200, exc.snippet)
@@ -3214,12 +3093,13 @@ async def forward(request, path):
                             break
                         continue
                     except Exception as e:
+                        transport_error = e
                         try:
                             if client is not None:
                                 await client.aclose()
                         except Exception: pass
                         _ensure_progress(candidates, attempted_pids, pids_before)
-                        if used_url == p["url"]:
+                        if r is None:
                             used_url = _race_used(candidates, hedge_id, attempted_pids)
                         detail = f"{type(e).__name__} via {used_url}"
                         if forwarded:
@@ -3248,6 +3128,7 @@ async def forward(request, path):
                             await _retry_backoff(attempts)
                         continue
                     finally:
+                        _note_webshare_outcome(candidates, used_url, r, transport_error)
                         if r is not None:
                             try:
                                 await r.aclose()

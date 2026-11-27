@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Regression tests for request-dialect-aware endpoint selection.
 
-Updated 2026-09-15 for the PRIMARY-FIRST hierarchy (Boss): the primary
-endpoint is always tried first regardless of dialect; only among the
-REMAINING endpoints does native-dialect come before translated. When no
-primary is flagged, the old native-first behaviour applies.
+The gateway tries the eligible primary endpoint first. It then tries
+native-dialect endpoints before those requiring format translation.
 """
 import sys
 import unittest

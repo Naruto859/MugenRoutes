@@ -66,12 +66,6 @@ _OAI_HINTS = ("chat/completions", "completions")
 def detect_client_shape(path: str, body: Optional[dict] = None) -> str:
     """Return 'anthropic', 'openai' or 'responses' for the INBOUND request.
 
-    Three dialects are in the wild, not two (Ciel, 2026-09-12): Codex CLI
-    dropped the chat wire protocol entirely and now speaks only the OpenAI
-    *Responses* API (``POST /v1/responses``), so a gateway that knows just
-    ``/v1/messages`` and ``/v1/chat/completions`` forwards that body verbatim
-    and every upstream answers "not implemented".
-
     The path is authoritative (``v1/messages`` / ``v1/chat/completions`` /
     ``v1/responses``); the body is only consulted when the path is ambiguous,
     using the fields that exist in exactly one dialect: Responses carries
@@ -931,10 +925,7 @@ def iter_sse_frames(buf: bytes) -> Tuple[List[Tuple[Optional[str], str]], bytes]
 # ==========================================================================
 # OpenAI RESPONSES dialect (``POST /v1/responses``)
 #
-# The third dialect on the wire. Codex CLI 0.140+ removed `wire_api = "chat"`
-# entirely, so a Codex client can ONLY speak this shape; forwarding it verbatim
-# to a chat/messages provider yields `500 not implemented` (measured against
-# justwoker + kktoken, 2026-09-06) or a 200 with zero bytes (camel-hub).
+# Adapt Responses payloads before sending them to Chat or Messages endpoints.
 #
 # Everything here is a pure structural mapping. Protocol-owned bytes  -
 # `call_id`, tool names, the `arguments` JSON string, image data URLs  -  are

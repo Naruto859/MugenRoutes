@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""T2: LLMTranslator \u2014 custom LLM translation backend (2026-09-14).
+"""Test custom LLM translation backends.
 
-Boss's requirements encoded as tests:
+Coverage includes:
 - api_mode-aware request shape (anthropic_messages | chat_completions)
 - max_output_tokens: 0=AUTO -> int(input_tokens*1.5)+256; or a fixed user value
 - RPM pacing: 30 RPM backend must not fire more than 30 calls in the first
@@ -158,7 +158,7 @@ class LLMTranslatorTests(unittest.TestCase):
         sent = r.calls[0]["payload"]["messages"][1]["content"]
         self.assertEqual(sent, text)
 
-    # -- configurable timeout (Boss 2026-09-14: "hardcoded mat rakho") ----------
+    # Configurable request timeout.
     def test_timeout_from_row_overrides_default(self):
         from app import llm_translate
         r = Responder(replies=["ok"])

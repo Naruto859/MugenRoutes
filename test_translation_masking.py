@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""T4: whole-text placeholder masking for LLM translation backends (2026-09-23).
+"""Test whole-text placeholder masking for LLM translation backends.
 
-Root cause fixed here: the per-fragment path translated each prose span BETWEEN
-protected code/URL/JSON spans independently, which shatters sentence grammar for
-an LLM backend (measured: "Boss, I `auth.py` I need to fix a bug ..."). LLM
-backends now mask every protected span as a nonce placeholder and translate the
-WHOLE message in one call, then restore the spans byte-for-byte.
+Whole-text translation preserves grammar across protected code, URLs, and JSON.
 
 These tests use a deterministic fake translator (no network) so they assert the
 CONTRACT, not a live model:
@@ -45,7 +41,7 @@ class _FakeLLM:
 
 class MaskingUnitTests(unittest.TestCase):
     def test_mask_restore_roundtrip_byte_for_byte(self):
-        text = ("Boss, mujhe `auth.py` ka bug fix karna hai, doc "
+        text = ("Avery, mujhe `auth.py` ka bug fix karna hai, doc "
                 "https://api.example.com/v1/docs par hai, args "
                 '{"id":"toolu_bdrk_01ABC","path":"/path/to/file"} the.')
         masked, spans, nonce = LT._mask_protected(text)
@@ -58,7 +54,7 @@ class MaskingUnitTests(unittest.TestCase):
 
     def test_whole_message_single_call_not_fragmented(self):
         text = ("mujhe `auth.py` ka bug \u0920\u0940\u0915 \u0915\u0930\u0928\u093e \u0939\u0948 aur uska doc "
-                "https://x.io/y par hai")
+                "https://example.invalid/y par hai")
         fake = _FakeLLM()
         out, changed = asyncio.run(LT.translate_text(text, fake))
         # ONE call carrying the whole masked message  -  not one call per fragment
@@ -66,7 +62,7 @@ class MaskingUnitTests(unittest.TestCase):
         self.assertTrue(changed)
         # protected spans survive byte-for-byte
         self.assertIn("`auth.py`", out)
-        self.assertIn("https://x.io/y", out)
+        self.assertIn("https://example.invalid/y", out)
         # no placeholder leaked into the final text
         self.assertNotIn("ZZ", out)
 
@@ -74,7 +70,7 @@ class MaskingUnitTests(unittest.TestCase):
         body = json.dumps({
             "model": "m",
             "messages": [{"role": "user", "content":
-                "Boss, mujhe `make_token()` ka bug fix karna hai. Model "
+                "Avery, mujhe `make_token()` ka bug fix karna hai. Model "
                 "claude-opus-4-8 use karo, doc https://api.example.com/v1/docs "
                 'par hai aur args {"tool":"x","id":"toolu_bdrk_9"} the.'}],
         }).encode()

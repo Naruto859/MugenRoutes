@@ -595,7 +595,7 @@ class DetectionTests(unittest.TestCase):
 
     def test_real_google_translator_handles_hindi_and_hinglish(self):
         samples = [
-            "\u0906\u092a Ciel \u0939\u0948\u0902 \u0914\u0930 context \u0938\u0941\u0930\u0915\u094d\u0937\u093f\u0924 \u0930\u0916\u094b\u0964",
+            "\u0906\u092a Avery \u0939\u0948\u0902 \u0914\u0930 context \u0938\u0941\u0930\u0915\u094d\u0937\u093f\u0924 \u0930\u0916\u094b\u0964",
             "AgentRouter \u0938\u093f\u0930\u094d\u092b Hindi block karta hai.",
             "\u0915\u0932 \u092e\u0941\u091d\u0947 result \u092c\u0924\u093e\u0928\u093e\u0964",
         ]
@@ -639,7 +639,7 @@ class RequestTranslationTests(unittest.TestCase):
     def test_anthropic_translates_natural_language_but_preserves_protocol(self):
         body = {
             "model": "claude-opus-4-8",
-            "system": "\u0906\u092a Ciel \u0939\u0948\u0902. Keep API names exact.",
+            "system": "\u0906\u092a Avery \u0939\u0948\u0902. Keep API names exact.",
             "messages": [
                 {"role": "user", "content": [
                     {"type": "text", "text": "\u092f\u0947 URL https://example.com \u0914\u0930 `max_tokens` \u092e\u0924 \u092c\u0926\u0932\u0928\u093e"},
@@ -670,7 +670,7 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_openai_preserves_tool_call_arguments_and_translates_tool_output(self):
         body = {"messages": [
-            {"role": "system", "content": "\u0906\u092a Ciel \u0939\u0948\u0902"},
+            {"role": "system", "content": "\u0906\u092a Avery \u0939\u0948\u0902"},
             {"role": "user", "content": "kal mujhe bata dena"},
             {"role": "assistant", "content": "\u0915\u0930 \u0930\u0939\u0940 \u0939\u0942\u0901", "tool_calls": [{
                 "id": "call_exact", "type": "function",
@@ -693,7 +693,7 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertEqual(fake.seen, [])
 
     def test_default_path_batches_many_context_fields_into_one_call(self):
-        body = {"system": "\u0906\u092a Ciel \u0939\u0948\u0902", "messages": [
+        body = {"system": "\u0906\u092a Avery \u0939\u0948\u0902", "messages": [
             {"role": "user", "content": f"\u092e\u0941\u091d\u0947 result \u092c\u0924\u093e\u0928\u093e {i}"} for i in range(20)
         ]}
         calls = []
@@ -719,7 +719,7 @@ class RequestTranslationTests(unittest.TestCase):
              "content": f"English context fragment {i}"}
             for i in range(70)
         ]}
-        body["messages"].append({"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947 Boss, result \u092c\u0924\u093e\u0913"})
+        body["messages"].append({"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947 Avery, result \u092c\u0924\u093e\u0913"})
         calls = []
 
         async def fake_details(parts, proxy_urls=None, source_languages=None):
@@ -727,7 +727,7 @@ class RequestTranslationTests(unittest.TestCase):
                 return [(part, language) for part, language in
                         zip(parts, source_languages)]
             calls.append(list(parts))
-            return [("Hello Boss, tell me the result", "hi")
+            return [("Hello Avery, tell me the result", "hi")
                     if "\u0928\u092e\u0938\u094d\u0924\u0947" in part else
                     (part, "en")
                     for part in parts]
@@ -739,9 +739,9 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertGreater(len(calls), 1)
         flattened = [part for wave in calls for part in wave]
         self.assertGreater(len(flattened), 64)
-        self.assertIn("\u0928\u092e\u0938\u094d\u0924\u0947 Boss, result \u092c\u0924\u093e\u0913", flattened)
+        self.assertIn("\u0928\u092e\u0938\u094d\u0924\u0947 Avery, result \u092c\u0924\u093e\u0913", flattened)
         self.assertEqual(json.loads(raw)["messages"][-1]["content"],
-                         "Hello Boss, tell me the result")
+                         "Hello Avery, tell me the result")
 
     def test_payload_over_64k_is_chunked_without_hard_failure(self):
         hindi = ("\u092f\u0939 \u090f\u0915 \u0932\u0902\u092c\u093e \u0905\u0928\u0941\u0935\u093e\u0926 \u092a\u0930\u0940\u0915\u094d\u0937\u0923 \u0935\u093e\u0915\u094d\u092f \u0939\u0948\u0964 " * 2200).strip()

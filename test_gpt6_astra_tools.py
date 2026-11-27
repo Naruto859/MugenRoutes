@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated tests for gpt-6-astra function tools translation in AI-Gateway-v7 (Phoenix).
+"""Test gpt-6-astra function tool translation and routing.
 
 Verifies:
 1. Anthropic -> Responses request translation with function tools.

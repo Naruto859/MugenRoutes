@@ -1,7 +1,6 @@
-"""Custom LLM translation backends (2026-09-14).
+"""Custom LLM translation backends.
 
-Boss's requirement: translation via any LLM endpoint the user adds \u2014 URL,
-key, model id, and wire format (Anthropic Messages or OpenAI Chat
+Configure each endpoint's URL, key, model ID, and wire format (Anthropic Messages or OpenAI Chat
 Completions) are all per-backend settings, orderable against the built-in
 Google backend, with per-backend proxy config, RPM pacing and a dynamic
 max_output_tokens.
@@ -20,8 +19,7 @@ from typing import Awaitable, Callable
 
 import httpx
 
-# The exact-paste prompt Boss asked for: any AI must return ONLY the
-# translated text, nothing added, nothing explained.
+# Request a direct translation and preserve protocol content.
 DEFAULT_SYSTEM_PROMPT = (
     "You are a translation engine. Translate the user's text to English. "
     "Return ONLY the translation, exactly and completely \u2014 no preamble, no "
@@ -36,8 +34,7 @@ _CHARS_PER_TOKEN = 2.8
 _AUTO_MULTIPLIER = 1.5
 _AUTO_BUFFER_TOKENS = 256
 
-# Per-backend request timeout is CONFIGURABLE (Boss 2026-09-14: "hardcoded mat
-# rakho")  -  stored per backend row in `timeout_seconds`, 0/absent = this default.
+# The default applies when a backend leaves timeout_seconds unset or sets it to zero.
 DEFAULT_TIMEOUT_SECONDS = 120.0
 
 
@@ -125,7 +122,7 @@ class LLMTranslator:
         # tokens are sent to external LLMs that could drop or corrupt them.
         self.whole_text_masking = False
         self.max_output_tokens = max(0, int(self.row.get("max_output_tokens") or 0))
-        # Per-backend request timeout (Boss 2026-09-14: customizable, 0 = default)
+        # Zero selects the default timeout.
         self.timeout_seconds = float(self.row.get("timeout_seconds") or 0) or DEFAULT_TIMEOUT_SECONDS
         self._bucket = _RPMBucket(self.row.get("rpm") or 0)
         self._http_call = http_call

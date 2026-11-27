@@ -21,13 +21,22 @@ class WebshareRoutingError(Exception):
     """No healthy exit satisfies this endpoint's routing requirements."""
 
 
+class WebshareUnavailableError(WebshareRoutingError):
+    """Webshare inventory or an eligible exit is temporarily unavailable."""
+
+
 _assignments = {}
 _assignment_lock = threading.Lock()
 _inventory_lock = asyncio.Lock()
 _replace_until = {}
-_revalidate_until = {}
+_inventory_verified_at = {}
+_inventory_retry_after_failure = {}
 _active_keys = {}
-_legacy_bad_until = {}
+_transport_health = {}
+_transport_lock = threading.Lock()
+_TRANSPORT_FAILURE_LIMIT = 5
+_TRANSPORT_COOLDOWN_SECONDS = 30
+_INVENTORY_REFRESH_INTERVAL = 60
 _API_BASE = "https://proxy.webshare.io/api/v2"
 
 
@@ -53,7 +62,7 @@ def _exit_ip(candidate):
 
 
 def _legacy_material(tgt):
-    """Read Ciel's existing encrypted inventory without changing its key/cache."""
+    """Read the legacy encrypted inventory and provider credentials."""
     if not enabled(tgt.get("use_webshare_proxy")) or tgt.get("webshare_api_key"):
         return "", []
     token = ""
@@ -82,8 +91,6 @@ def _legacy_material(tgt):
                     continue
                 url = validate_proxy_url(entry.get("url"))
                 identity = "legacy_webshare:" + key_fingerprint(url)[:20]
-                if _legacy_bad_until.get(identity, 0) > time.monotonic():
-                    continue
                 candidates.append({"id": identity, "url": url, "provider": "webshare",
                                    "enabled": 1, "status": "ok", "label": "Webshare"})
             except (TypeError, ValueError):
@@ -94,15 +101,46 @@ def _legacy_material(tgt):
         return token, []
 
 
-def mark_legacy_bad(identity):
-    _legacy_bad_until[identity] = time.monotonic() + 120
+def note_transport_failure(identity):
+    with _transport_lock:
+        now = time.monotonic()
+        failures, until = _transport_health.get(identity, (0, 0))
+        if until > now:
+            return
+        failures += 1
+        if failures >= _TRANSPORT_FAILURE_LIMIT:
+            _transport_health[identity] = (0, now + _TRANSPORT_COOLDOWN_SECONDS)
+        else:
+            _transport_health[identity] = (failures, until)
 
 
-def mark_legacy_good(identity):
-    _legacy_bad_until.pop(identity, None)
+def note_transport_response(identity):
+    with _transport_lock:
+        _, until = _transport_health.get(identity, (0, 0))
+        if until and until <= time.monotonic():
+            # Keep an expired cooldown available for inventory verification.
+            _transport_health[identity] = (0, until)
+        else:
+            _transport_health.pop(identity, None)
 
 
-def _healthy_inventory(account, legacy=()):
+def _healthy_inventory(inventory):
+    with _transport_lock:
+        now = time.monotonic()
+        return [proxy for proxy in inventory if _transport_health.get(proxy["id"], (0, 0))[1] <= now]
+
+
+def _inventory_needs_revalidation(account, inventory):
+    verified_at = _inventory_verified_at.get(account, 0)
+    if _inventory_retry_after_failure.get(account, 0) > time.monotonic():
+        return False
+    with _transport_lock:
+        now = time.monotonic()
+        return any(verified_at < _transport_health.get(proxy["id"], (0, 0))[1] <= now
+                   for proxy in inventory)
+
+
+def _inventory(account, legacy=()):
     rows = db.get_webshare_proxies(account) if account else db.get_webshare_proxies()
     if not rows and legacy and (not account or not db.has_webshare_inventory(account)):
         rows = legacy
@@ -143,22 +181,27 @@ async def _fetch_inventory(client, headers):
     raise WebshareRoutingError("Webshare inventory exceeded the pagination limit")
 
 
-async def _refresh_inventory(token, account, revalidate=False):
+async def _refresh_inventory(token, account, revalidate=False, *, verify_cooldown=False):
     async with _inventory_lock:
-        if db.has_webshare_inventory(account) and not revalidate:
+        if verify_cooldown and not _inventory_needs_revalidation(account, _inventory(account)):
             return
-        if revalidate:
-            if _revalidate_until.get(account, 0) > time.monotonic():
-                return
-            _revalidate_until[account] = time.monotonic() + 60
+        if not (revalidate or verify_cooldown) and db.has_webshare_inventory(account):
+            return
+        now = time.monotonic()
+        if _inventory_retry_after_failure.get(account, 0) > now:
+            raise WebshareUnavailableError("Webshare inventory is unavailable")
+        if (revalidate and not verify_cooldown
+                and now - _inventory_verified_at.get(account, float("-inf")) < _INVENTORY_REFRESH_INTERVAL):
+            return
         try:
             async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
                 proxies = await _fetch_inventory(client, {"Authorization": "Token " + token})
-            if not proxies:
-                raise WebshareRoutingError("Webshare returned no healthy direct proxies")
             db.upsert_webshare_inventory(proxies, account)
         except (httpx.HTTPError, ValueError, TypeError, sqlite3.Error, WebshareRoutingError):
-            raise WebshareRoutingError("Webshare inventory is unavailable") from None
+            _inventory_retry_after_failure[account] = time.monotonic() + _INVENTORY_REFRESH_INTERVAL
+            raise WebshareUnavailableError("Webshare inventory is unavailable") from None
+        _inventory_verified_at[account] = now
+        _inventory_retry_after_failure.pop(account, None)
 
 
 async def import_inventory(tgt):
@@ -166,8 +209,10 @@ async def import_inventory(tgt):
     if not enabled(tgt.get("use_webshare_proxy")) or not (token := tgt.get("webshare_api_key")):
         return
     account = key_fingerprint(token)
-    if not _healthy_inventory(account):
+    if not _inventory(account):
         await _refresh_inventory(token, account, revalidate=db.has_webshare_inventory(account))
+        if not _inventory(account):
+            raise WebshareUnavailableError("Webshare returned no healthy direct proxies")
 
 
 def _endpoint_identity(tgt):
@@ -214,12 +259,20 @@ def _select(tgt, api_key, candidates, excluded_ids, avoid_ip, account):
             if state.get("provider_scope") == account and state.get("routed_hash") == slot:
                 bindings[slot] = state["exit_ip"]
         occupied = {ip for key, ip in bindings.items() if auto and key not in (slot, "shared")}
-        eligible = [candidate for candidate in candidates if candidate["id"] not in excluded_ids
-                    and candidate["exit_ip"] not in occupied
+        eligible = [candidate for candidate in candidates if candidate["exit_ip"] not in occupied
                     and (not auto or candidate["exit_ip"] != avoid_ip)]
-        current = next((candidate for candidate in eligible
-                        if candidate["exit_ip"] == bindings.get(slot)), None)
-        selected = current or (eligible[0] if eligible else None)
+        bound_ip = bindings.get(slot)
+        if auto and bound_ip:
+            bound = [candidate for candidate in eligible if candidate["exit_ip"] == bound_ip]
+            eligible = bound or eligible
+        healthy = _healthy_inventory(eligible)
+        if eligible and not healthy:
+            raise WebshareUnavailableError("Webshare exit is cooling down after transport failures")
+        # Let ordinary routing exhaust its configured alternatives before retrying
+        # this exit. An attempted ID alone must not make a key lose its binding.
+        choices = [candidate for candidate in healthy if candidate["id"] not in excluded_ids] or healthy
+        selected = next((candidate for candidate in choices if candidate["exit_ip"] == bound_ip),
+                        choices[0] if choices else None)
         if selected is not None:
             bindings[slot] = selected["exit_ip"]
             return [selected]
@@ -244,7 +297,7 @@ def _replacement_error(response):
 
 async def _replace_exit(tgt, api_key, token, account, excluded_ids, old_ip):
     async with _inventory_lock:
-        inventory = _healthy_inventory(account)
+        inventory = _inventory(account)
         selected = _select(tgt, api_key, inventory, excluded_ids, old_ip, account)
         if selected:
             return selected
@@ -260,13 +313,16 @@ async def _replace_exit(tgt, api_key, token, account, excluded_ids, old_ip):
         claimed = False
         try:
             async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                verified_at = time.monotonic()
                 proxies = await _fetch_inventory(client, headers)
                 db.upsert_webshare_inventory(proxies, account)
-                inventory = _healthy_inventory(account)
+                _inventory_verified_at[account] = verified_at
+                _inventory_retry_after_failure.pop(account, None)
+                inventory = _inventory(account)
                 selected = _select(tgt, api_key, inventory, excluded_ids, old_ip, account)
                 previous_ips = {proxy["exit_ip"] for proxy in proxies}
-                has_distinct_healthy = any(proxy["exit_ip"] != old_ip for proxy in inventory)
-                if not selected and not has_distinct_healthy and old_ip in previous_ips:
+                has_distinct_exit = any(proxy["exit_ip"] != old_ip for proxy in inventory)
+                if not selected and not has_distinct_exit and old_ip in previous_ips:
                     if "daily_key_reset_ist" in tgt:
                         plan_id = await _default_plan(client, headers)
                         now = time.time()
@@ -277,8 +333,10 @@ async def _replace_exit(tgt, api_key, token, account, excluded_ids, old_ip):
                     _replace_until[account] = (time.monotonic() + 60, None)
                     proxies = await _request_replacement(client, replace_url, headers, old_ip, previous_ips)
                     db.upsert_webshare_inventory(proxies, account)
-                    fresh = [p for p in _healthy_inventory(account) if p["exit_ip"] not in previous_ips]
+                    fresh = [p for p in _inventory(account) if p["exit_ip"] not in previous_ips]
                     selected = _select(tgt, api_key, fresh, excluded_ids, old_ip, account)
+        except WebshareUnavailableError:
+            raise
         except (httpx.HTTPError, ValueError, TypeError, sqlite3.Error, WebshareRoutingError) as exc:
             error = str(exc) if isinstance(exc, WebshareRoutingError) else "Webshare proxy replacement failed"
             _replace_until[account] = (time.monotonic() + 60, error)
@@ -324,7 +382,14 @@ async def candidates_for_key(tgt, api_key, excluded_ids=(), avoid_ip=None):
     if not enabled(tgt.get("use_webshare_proxy")):
         return []
     token, account, legacy = _provider_scope(tgt)
-    inventory = _healthy_inventory(account, legacy)
+    inventory = _inventory(account, legacy)
+    if token and not avoid_ip and _inventory_needs_revalidation(account, inventory):
+        try:
+            await _refresh_inventory(token, account, verify_cooldown=True)
+        except WebshareUnavailableError:
+            # A failed control-plane request should still allow a cached data-plane probe.
+            pass
+        inventory = _inventory(account, legacy)
     selected = _select(tgt, api_key, inventory, excluded_ids, avoid_ip, account)
     if selected:
         return selected
@@ -332,7 +397,10 @@ async def candidates_for_key(tgt, api_key, excluded_ids=(), avoid_ip=None):
         return await _replace_exit(tgt, api_key, token, account, excluded_ids, avoid_ip)
     if token and not inventory:
         await _refresh_inventory(token, account, revalidate=db.has_webshare_inventory(account))
-        selected = _select(tgt, api_key, _healthy_inventory(account, legacy), excluded_ids, avoid_ip, account)
+        inventory = _inventory(account, legacy)
+        selected = _select(tgt, api_key, inventory, excluded_ids, avoid_ip, account)
         if selected:
             return selected
+    if not inventory:
+        raise WebshareUnavailableError("No healthy Webshare inventory is available")
     raise WebshareRoutingError("No distinct healthy Webshare exit IP is available")

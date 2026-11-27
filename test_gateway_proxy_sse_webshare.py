@@ -14,7 +14,7 @@ import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from starlette.requests import Request
@@ -65,6 +65,20 @@ def exit_candidate(number, status="ok"):
     return {"id": number, "url": "http://203.0.113." + str(number) + ":8080",
             "provider": "webshare", "label": "Webshare", "enabled": 1, "status": status,
             "exit_ip": "203.0.113." + str(number)}
+
+
+def seed_webshare_inventory(test, tgt, *numbers):
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    db._init(connection)
+    test.addCleanup(connection.close)
+    test.enterContext(patch.object(db, "_conn", connection))
+    test.enterContext(patch.object(webshare, "_transport_health", {}))
+    test.enterContext(patch.object(webshare, "_inventory_verified_at", {}))
+    test.enterContext(patch.object(webshare, "_inventory_retry_after_failure", {}))
+    account = webshare.key_fingerprint(tgt["webshare_api_key"])
+    db.upsert_webshare_inventory([exit_candidate(number) for number in numbers], account)
+    return account
 
 
 class ProxyValidationTests(unittest.TestCase):
@@ -341,6 +355,163 @@ class WebshareRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second, [])
         self.assertIn("distinct healthy", tgt["_webshare_error"])
 
+    async def test_recovers_cached_inventory_flags_for_same_key(self):
+        tgt = {"id": 1, "use_webshare_proxy": 1, "webshare_auto_switch_on_key_change": 1,
+               "webshare_api_key": "unit-inventory", "proxy_fallback": 0}
+        account = seed_webshare_inventory(self, tgt, 1)
+        proxy = db.get_webshare_proxies(account)[0]
+        with patch.object(webshare, "_fetch_inventory", AsyncMock()) as fetch:
+            for status, note in [("unhealthy", "403 proxy switch"), ("banned", "waf")]:
+                with self.subTest(status=status):
+                    db.update_proxy(proxy["id"], status=status, fail_count=3, note=note)
+                    selected = await F._route_candidates(tgt, set(), 1, api_key="first-key")
+                    self.assertEqual(selected[0]["exit_ip"], proxy["exit_ip"])
+                    row = db.get_proxy(proxy["id"])
+                    self.assertEqual((row["status"], row["fail_count"], row["note"]), ("ok", 0, ""))
+            fetch.assert_not_awaited()
+
+    async def test_refresh_recovers_current_exit_and_preserves_inventory_boundaries(self):
+        tgt = {"use_webshare_proxy": 1, "webshare_api_key": "unit-refresh"}
+        account = seed_webshare_inventory(self, tgt, 1, 2, 3, 4)
+        live, removed, disabled, banned = db.get_webshare_proxies(account)
+        db.update_proxy(live["id"], status="unhealthy", fail_count=3, note="403 proxy switch")
+        db.update_proxy(removed["id"], status="unhealthy")
+        db.update_proxy(disabled["id"], enabled=0, status="unhealthy")
+        db.update_proxy(banned["id"], status="banned", note="operator ban")
+        db.upsert_webshare_inventory([exit_candidate(5)], "other-account")
+        other = db.get_webshare_proxies("other-account")[0]
+        db.update_proxy(other["id"], status="unhealthy")
+        with patch.object(webshare, "_fetch_inventory", AsyncMock(return_value=[live, disabled, banned])):
+            await webshare._refresh_inventory(tgt["webshare_api_key"], account, revalidate=True)
+        self.assertEqual([row["exit_ip"] for row in db.get_webshare_proxies(account)], [live["exit_ip"]])
+        self.assertEqual(db.get_proxy(live["id"])["fail_count"], 0)
+        self.assertEqual(db.get_proxy(removed["id"])["status"], "webshare_stale")
+        self.assertEqual(db.get_proxy(disabled["id"])["enabled"], 0)
+        self.assertEqual(db.get_proxy(banned["id"])["status"], "banned")
+        self.assertEqual(db.get_proxy(other["id"])["status"], "unhealthy")
+
+    async def test_five_consecutive_transport_errors_cool_down_then_retry_same_exit(self):
+        tgt = {"use_webshare_proxy": 1, "webshare_auto_switch_on_key_change": 1,
+               "webshare_api_key": "unit-transport", "proxy_fallback": 0}
+        account = seed_webshare_inventory(self, tgt, 1, 2)
+        proxy = db.get_webshare_proxies(account)[0]
+        attempted = set()
+        route_state = {}
+
+        async def route():
+            return await F._route_candidates(tgt, attempted, 1, api_key="first-key", route_state=route_state)
+
+        def exchange(request):
+            if upstream_status is not None:
+                return httpx.Response(upstream_status, json={"content": [{"type": "text", "text": "OK"}]})
+            raise httpx.ConnectTimeout("unit transport failure")
+
+        async def attempt():
+            candidates = await route()
+            self.assertEqual([row["id"] for row in candidates], [proxy["id"]])
+            return await F._consume_assemble(candidates, "https://upstream.invalid/v1/messages",
+                                             {}, b"{}", httpx.Timeout(1), "anthropic", attempted)
+
+        clock = Mock(return_value=100)
+        upstream_status = None
+        inventory = db.get_webshare_proxies(account)
+        with patch.object(webshare, "time", Mock(monotonic=clock)), \
+             patch.object(webshare, "_fetch_inventory", AsyncMock(return_value=inventory)) as fetch, \
+             patch.object(webshare, "_request_replacement", AsyncMock()) as replace, \
+             patch.object(F, "_build_client", side_effect=lambda *args:
+                          httpx.AsyncClient(transport=httpx.MockTransport(exchange))):
+            for _ in range(4):
+                self.assertEqual((await attempt())[1], "ConnectTimeout")
+            upstream_status = 503
+            self.assertEqual((await attempt())[1], "503")
+            upstream_status = None
+            for _ in range(5):
+                self.assertEqual((await attempt())[1], "ConnectTimeout")
+            self.assertEqual(await route(), [])
+            self.assertIn("cooling down", tgt["_webshare_error"])
+            self.assertEqual((db.get_proxy(proxy["id"])["status"], db.get_proxy(proxy["id"])["fail_count"]), ("ok", 0))
+            clock.return_value = 129
+            self.assertEqual(await route(), [])
+            fetch.assert_not_awaited()
+            clock.return_value = 130
+            upstream_status = 200
+            self.assertEqual((await attempt())[:2], ("respond", 200))
+            self.assertEqual(db.get_proxy(proxy["id"])["success_count"], 1)
+            fetch.assert_awaited_once()
+            replace.assert_not_awaited()
+
+    async def test_cooldown_uses_configured_fallback_and_preserves_key_isolation(self):
+        tgt = {"use_webshare_proxy": 1, "webshare_auto_switch_on_key_change": 1,
+               "webshare_api_key": "unit-fallback", "proxy_fallback": 0}
+        seed_webshare_inventory(self, tgt, 1, 2)
+        state = {}
+        first = await F._route_candidates(tgt, set(), 1, api_key="first-key", route_state=state)
+        second = await F._route_candidates(tgt, set(), 1, api_key="second-key", route_state=state)
+        for _ in range(5):
+            webshare.note_transport_failure(second[0]["id"])
+        self.assertEqual(await F._route_candidates(tgt, set(), 1, api_key="second-key", route_state=state), [])
+        custom = dict(tgt, proxy_priority='["webshare","custom_0"]',
+                      custom_proxies='["http://custom.invalid:8080"]')
+        result = await F._route_candidates(custom, set(), 1, api_key="second-key", route_state=state)
+        self.assertEqual([row["id"] for row in result], ["custom_0"])
+        pool = {"id": 99, "url": "http://pool.invalid:8080"}
+        with patch.object(F.proxy_pool, "ordered_for_request", return_value=[pool]):
+            result = await F._route_candidates(dict(tgt, proxy_fallback=1), set(), 1,
+                                               api_key="second-key", route_state=state)
+        self.assertEqual(result, [pool])
+        switch_state = dict(state, key=webshare.key_fingerprint("first-key"), exit_ip=first[0]["exit_ip"])
+        self.assertEqual(await F._route_candidates(custom, set(), 1, api_key="second-key",
+                                                  route_state=switch_state), [])
+
+    async def test_expired_cooldown_revalidates_and_removes_an_empty_provider_inventory(self):
+        tgt = {"use_webshare_proxy": 1, "webshare_auto_switch_on_key_change": 1,
+               "webshare_api_key": "unit-removed", "proxy_fallback": 0}
+        account = seed_webshare_inventory(self, tgt, 1)
+        proxy = (await webshare.candidates_for_key(tgt, "first-key"))[0]
+        clock = Mock(return_value=100)
+        custom = dict(tgt, proxy_priority='["webshare","custom_0"]',
+                      custom_proxies='["http://custom.invalid:8080"]')
+        with patch.object(webshare, "time", Mock(monotonic=clock)), \
+             patch.object(webshare, "_fetch_inventory", AsyncMock(side_effect=[[proxy], []])) as fetch, \
+             patch.object(webshare, "_request_replacement", AsyncMock()) as replace:
+            await webshare._refresh_inventory(tgt["webshare_api_key"], account, revalidate=True)
+            clock.return_value = 105
+            for _ in range(5):
+                webshare.note_transport_failure(proxy["id"])
+            clock.return_value = 135
+            webshare.note_transport_failure(proxy["id"])
+            for _ in range(2):
+                with self.assertRaises(webshare.WebshareUnavailableError):
+                    await webshare.candidates_for_key(tgt, "first-key")
+            routed = await F._route_candidates(custom, set(), 1, api_key="first-key")
+            self.assertEqual([row["id"] for row in routed], ["custom_0"])
+            self.assertEqual(await F._route_candidates(tgt, set(), 1, api_key="first-key"), [])
+            self.assertEqual(fetch.await_count, 2)
+            replace.assert_not_awaited()
+        self.assertTrue(db.has_webshare_inventory(account))
+        self.assertEqual(db.get_webshare_proxies(account), [])
+        self.assertEqual(db.get_proxy(proxy["id"])["status"], "webshare_stale")
+
+    async def test_failed_cooldown_verification_backs_off_and_allows_a_cached_probe(self):
+        tgt = {"use_webshare_proxy": 1, "webshare_api_key": "unit-refresh-retry"}
+        account = seed_webshare_inventory(self, tgt, 1)
+        proxy = db.get_webshare_proxies(account)[0]
+        clock = Mock(return_value=100)
+        with patch.object(webshare, "time", Mock(monotonic=clock)), \
+             patch.object(webshare, "_fetch_inventory", AsyncMock(
+                 side_effect=[httpx.ConnectError("unit control-plane failure"), [proxy]])) as fetch:
+            for _ in range(5):
+                webshare.note_transport_failure(proxy["id"])
+            clock.return_value = 130
+            for _ in range(2):
+                self.assertEqual(await webshare.candidates_for_key(tgt, "first-key"), [proxy])
+            clock.return_value = 189
+            self.assertEqual(await webshare.candidates_for_key(tgt, "first-key"), [proxy])
+            fetch.assert_awaited_once()
+            clock.return_value = 190
+            self.assertEqual(await webshare.candidates_for_key(tgt, "first-key"), [proxy])
+            self.assertEqual(fetch.await_count, 2)
+
     async def test_api_inventory_unpacks_named_proxy_fields_and_skips_invalid_exits(self):
         inventory = []
         original_client = httpx.AsyncClient
@@ -372,8 +543,7 @@ class WebshareRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_proxy_replacement_is_shared_by_concurrent_key_switches(self):
         tgt = {"id": 1, "use_webshare_proxy": 1, "webshare_auto_switch_on_key_change": 1,
                "webshare_api_key": "unit-provider", "proxy_fallback": 0}
-        account = webshare.key_fingerprint(tgt["webshare_api_key"])
-        webshare.db.upsert_webshare_inventory([exit_candidate(1)], account)
+        account = seed_webshare_inventory(self, tgt, 1)
         real_client = httpx.AsyncClient
         post_entered = asyncio.Event()
         allow_replacement = asyncio.Event()
@@ -405,12 +575,14 @@ class WebshareRoutingTests(unittest.IsolatedAsyncioTestCase):
         async def route(key, state):
             return await F._route_candidates(tgt, set(), 1, api_key=key, route_state=state)
 
-        self.addCleanup(webshare.db.upsert_webshare_inventory, [], account)
         with patch.object(webshare.httpx, "AsyncClient", side_effect=client), \
              patch.object(webshare.asyncio, "sleep", AsyncMock()):
             first_state = {}
             old = await route("first-key", first_state)
             self.assertEqual(await route("first-key", {}), old)
+            for _ in range(5):
+                webshare.note_transport_failure(old[0]["id"])
+            self.assertEqual(await route("first-key", first_state), [])
             self.assertEqual(requests, [])
             other_state = dict(first_state)
             first = asyncio.create_task(route("second-key", first_state))
@@ -431,9 +603,7 @@ class WebshareRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_replacement_quota_error_is_sanitized_and_cached(self):
         tgt = {"id": 1, "use_webshare_proxy": 1, "webshare_auto_switch_on_key_change": 1,
                "webshare_api_key": "unit-quota-provider"}
-        account = webshare.key_fingerprint(tgt["webshare_api_key"])
-        db.upsert_webshare_inventory([exit_candidate(1)], account)
-        self.addCleanup(db.upsert_webshare_inventory, [], account)
+        seed_webshare_inventory(self, tgt, 1)
         real_client = httpx.AsyncClient
         posts = []
 
@@ -468,6 +638,12 @@ class Chunks(httpx.AsyncByteStream):
         self.closed = True
 
 
+class InterruptedBody(Chunks):
+    async def __aiter__(self):
+        yield self.data
+        raise httpx.ReadError("unit interrupted body")
+
+
 class RelayRegressionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         F._EP_COOLDOWN.clear()
@@ -484,10 +660,14 @@ class RelayRegressionTests(unittest.IsolatedAsyncioTestCase):
                      "endpoint_failover_keywords": "", "key_failover_keywords": "quota"}, **fields)
 
     async def run_request(self, targets, replies, kind="responses", translated=False, corrupt_first=False,
-                          headers=None, input_text="Hello", request_fields=None):
+                          headers=None, input_text="Hello", request_fields=None, *, mock_health=True,
+                          max_retries=1):
         path = "v1/responses" if kind == "responses" else "v1/chat/completions"
         payload = {"model": "unit-model", "stream": True}
         payload.update({"input": input_text} if kind == "responses" else {"messages": [{"role": "user", "content": input_text}]})
+        if kind == "anthropic":
+            path = "v1/messages"
+            payload["max_tokens"] = 10
         payload.update(request_fields or {})
         raw = json.dumps(payload).encode()
         async def receive():
@@ -495,7 +675,8 @@ class RelayRegressionTests(unittest.IsolatedAsyncioTestCase):
         request = Request({"type": "http", "method": "POST", "path": "/" + path,
                            "headers": [(key.encode(), value.encode()) for key, value in (headers or {}).items()],
                            "client": ("127.0.0.1", 1000)}, receive)
-        settings = {"require_client_key": "0", "max_retries": "1", "fx_translate_format": "1" if translated else "0",
+        settings = {"require_client_key": "0", "max_retries": str(max_retries),
+                    "fx_translate_format": "1" if translated else "0",
                     "fx_translate_language": "0", "keepalive_ping_interval": "1"}
         async def handler(up_request):
             self.calls.append({"url": str(up_request.url), "authorization": up_request.headers.get("authorization"),
@@ -514,9 +695,11 @@ class RelayRegressionTests(unittest.IsolatedAsyncioTestCase):
         def resolve(tgt, attempted, count, attempt_idx=None):
             return [{"id": 1, "url": TEST_KEY}] if tgt["id"] == 1 else [{"id": "__direct__", "url": ""}]
         preprocessing = patch.object(F, "_prepare_request", side_effect=prepare) if translated else nullcontext()
-        with patch.object(F, "_targets", return_value=targets), preprocessing, \
+        mark_good = patch.object(F, "_mark_used_good") if mock_health else nullcontext()
+        mark_bad = patch.object(F, "_mark_used_bad") if mock_health else nullcontext()
+        with patch.object(F, "_targets", return_value=targets), preprocessing, mark_good, mark_bad, \
              patch.object(F, "_build_client", side_effect=build), \
-             patch.object(F, "_mark_used_good"), patch.object(F, "_mark_used_bad"), \
+             patch.object(F, "_retry_backoff", AsyncMock()), \
              patch.object(F.db, "get_all_settings", return_value=settings), \
              patch.object(F.db, "get_setting", side_effect=lambda key, default=None: settings.get(key, default)), \
              patch.object(F.db, "add_log", side_effect=lambda **fields: self.logs.append(fields)):
@@ -530,6 +713,96 @@ class RelayRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(client.is_closed for _, client in self.clients))
         self.assertTrue(all(stream.closed for stream in self.streams))
         return output
+
+    async def test_repeated_http_errors_keep_sole_webshare_exit_for_the_same_key(self):
+        tgt = self.target(mode="anthropic_messages", use_webshare_proxy=1,
+                          webshare_auto_switch_on_key_change=1, webshare_api_key="unit-http-errors")
+        account = seed_webshare_inventory(self, tgt, 1)
+        proxy = db.get_webshare_proxies(account)[0]
+        statuses = [403, 403, 403, 401, 500, 502, 503, 504, 524]
+        rejected = [(status, b'{"error":{"message":"upstream rejection"}}',
+                     {"content-type": "application/json"}) for status in statuses]
+        rejected.append((200, b"<html>WAF challenge</html>", {"content-type": "text/html"}))
+        with patch.object(webshare, "_fetch_inventory", AsyncMock()) as fetch, \
+             patch.object(webshare, "_request_replacement", AsyncMock()) as replace:
+            await self.run_request([tgt], rejected, kind="anthropic", mock_health=False,
+                                   max_retries=len(rejected))
+            self.assertTrue(any("403 proxy switch" in row["note"] for row in self.logs))
+            accepted = (200, b'{"type":"message","role":"assistant","stop_reason":"end_turn",'
+                        b'"content":[{"type":"text","text":"Recovered"}]}',
+                        {"content-type": "application/json"})
+            output = await self.run_request([tgt], rejected + [accepted], kind="anthropic", mock_health=False)
+            fetch.assert_not_awaited()
+            replace.assert_not_awaited()
+        self.assertIn(b"Recovered", output)
+        self.assertEqual(len(self.calls), len(rejected) + 1)
+        self.assertEqual({client[0][0]["exit_ip"] for client in self.clients}, {proxy["exit_ip"]})
+        row = db.get_proxy(proxy["id"])
+        self.assertEqual((row["status"], row["fail_count"]), ("ok", 0))
+
+    async def test_http_rejection_with_unreadable_body_keeps_webshare_eligible(self):
+        tgt = self.target(mode="anthropic_messages", use_webshare_proxy=1,
+                          webshare_auto_switch_on_key_change=1, webshare_api_key="unit-broken-body")
+        account = seed_webshare_inventory(self, tgt, 1)
+        proxy = db.get_webshare_proxies(account)[0]
+        db.set_setting("require_client_key", "0")
+        streams = []
+        real_client = httpx.AsyncClient
+
+        def upstream(request):
+            stream = InterruptedBody(b"partial rejection")
+            streams.append(stream)
+            return httpx.Response(403, headers={"content-type": "application/json"}, stream=stream)
+
+        def build(candidates, timeout, **kwargs):
+            self.assertEqual([candidate["id"] for candidate in candidates], [proxy["id"]])
+            return real_client(transport=httpx.MockTransport(upstream))
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        with patch.object(F, "_targets", return_value=[tgt]), \
+             patch.object(F, "_build_client", side_effect=build), \
+             patch.object(F.httpx, "AsyncClient", side_effect=AssertionError("unexpected direct client")):
+            for _ in range(2):
+                get = Request({"type": "http", "method": "GET", "path": "/v1/models", "headers": []}, receive)
+                self.assertEqual((await F.forward(get, "v1/models")).status_code, 403)
+                post = Request({"type": "http", "method": "POST", "headers": []})
+                self.assertEqual((await F._count_tokens(b'{"messages":[]}', {}, post)).status_code, 501)
+                result = await F.test_endpoint(tgt["base"], tgt["mode"], "first-key", "unit-model",
+                                               "Hello", endpoint=tgt)
+                self.assertEqual((result["status"], result["attempts"]), (403, 1))
+
+        self.assertEqual(len(streams), 6)
+        self.assertTrue(all(stream.closed for stream in streams))
+        self.assertEqual((await webshare.candidates_for_key(tgt, "first-key"))[0]["id"], proxy["id"])
+
+    async def test_interrupted_waf_body_still_triggers_diagnostic_fallback(self):
+        tgt = self.target(mode="anthropic_messages", use_webshare_proxy=1, webshare_api_key="unit-waf-body",
+                          proxy_priority='["webshare","custom_0"]',
+                          custom_proxies='["http://custom.invalid:8080"]')
+        account = seed_webshare_inventory(self, tgt, 1)
+        proxy = db.get_webshare_proxies(account)[0]
+        stream = InterruptedBody(b"<html><script>cf_chl</script>")
+        attempted = []
+
+        def build(candidates, timeout):
+            pid = candidates[0]["id"]
+            attempted.append(pid)
+
+            def upstream(request):
+                if pid == proxy["id"]:
+                    return httpx.Response(403, headers={"content-type": "text/html"}, stream=stream)
+                return httpx.Response(200, json={"content": [{"type": "text", "text": "OK"}]})
+
+            return httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+
+        with patch.object(F, "_build_client", side_effect=build):
+            result = await F.test_endpoint(tgt["base"], tgt["mode"], "first-key", "unit-model",
+                                           "Hello", endpoint=tgt)
+        self.assertTrue(result["ok"])
+        self.assertEqual(attempted, [proxy["id"], "custom_0"])
+        self.assertTrue(stream.closed)
 
     async def test_responses_id_toggle_preserves_calls_and_respects_store(self):
         call = {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "call_1"}
@@ -790,6 +1063,16 @@ class PersistenceAndApiTests(unittest.TestCase):
                 selected = select()
                 self.assertEqual(len(selected), 1)
                 self.assertNotEqual(selected[0]["id"], ws_pid)
+
+    def test_webshare_ordinary_guard_matches_the_proxy_host_not_credentials(self):
+        db.add_proxy("http://webshare.io:unit@203.0.113.10:8080")
+        db.add_proxy("http://webshare.io:8080")
+        ordinary, webshare_exit = db.list_proxies()
+        self.assertEqual([row["id"] for row in db.get_best_proxies()], [ordinary["id"]])
+        db.update_proxy(ordinary["id"], ordinary_only=True, status="ok", success_count=1)
+        db.update_proxy(webshare_exit["id"], ordinary_only=True, status="unhealthy")
+        self.assertEqual(db.get_proxy(ordinary["id"])["success_count"], 1)
+        self.assertEqual(db.get_proxy(webshare_exit["id"])["status"], "unknown")
 
     def test_data_directory_environment_override_is_preserved(self):
         spec = importlib.util.spec_from_file_location("app.gw21_db_probe", REPO / "app" / "db.py")

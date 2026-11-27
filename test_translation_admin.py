@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""T5: /admin/translation/* routes (2026-09-14).
-
-list | update | delete | test. The test route performs ONE REAL tiny
-translation through the backend (not a ping) \u2014 Boss's "test karke dikhao"
-standard: an API call that didn't raise is a claim, not a verification.
-"""
+"""Test translation backend management and the dashboard diagnostic route."""
 import asyncio, json, sys, unittest
 from unittest.mock import patch
 

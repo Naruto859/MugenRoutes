@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""T3: ordered backend chain in translate_request_report (2026-09-14).
-
-Boss's requirement: backends are tried in the USER's drag order (Google can
-be anywhere in the list). First backend fails -> next. All fail -> error
-(fail-closed, request blocked \u2014 never forward untranslated).
-"""
+"""Test translation backend ordering, failover, and error reporting."""
 import asyncio, json, sys, unittest
 from unittest.mock import patch
 

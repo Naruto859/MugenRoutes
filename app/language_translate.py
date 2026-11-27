@@ -460,7 +460,7 @@ async def _translate_text_masked(text: str, translator: Translator) -> tuple[str
 
     An LLM cannot reorder words across a hole in the sentence: translating each
     fragment BETWEEN protected spans independently shatters grammar (measured:
-    "Boss, I ``auth.py`` I need to fix a bug ..."). Instead mask every protected
+    "I need to fix a bug in auth.py"). Instead mask every protected
     span as a placeholder, translate the ENTIRE remaining prose in one call so
     the model sees a whole coherent sentence, then restore the spans
     byte-for-byte.

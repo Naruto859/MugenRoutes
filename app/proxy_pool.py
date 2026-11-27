@@ -152,10 +152,11 @@ def _pop_ready_proxies():
 
 def mark_good(pid, latency_ms=0):
     p = db.get_proxy(pid)
-    if not p:
+    if not p or is_webshare_proxy(p):
         return
     db.update_proxy(
         pid,
+        ordinary_only=True,
         status="ok",
         fail_count=0,
         success_count=p["success_count"] + 1,
@@ -169,7 +170,7 @@ def mark_good(pid, latency_ms=0):
 
 def mark_bad(pid, reason):
     p = db.get_proxy(pid)
-    if not p:
+    if not p or is_webshare_proxy(p):
         return
     fc = p["fail_count"] + 1
     if reason == "waf":
@@ -178,7 +179,7 @@ def mark_bad(pid, reason):
         status = "unhealthy"
     else:
         status = p["status"] if p["status"] != "banned" else "unhealthy"
-    db.update_proxy(pid, fail_count=fc, status=status, note=reason, last_used=time.time())
+    db.update_proxy(pid, ordinary_only=True, fail_count=fc, status=status, note=reason, last_used=time.time())
 
     # Track consecutive failures and trigger batch test if needed
     with _batch_lock:
@@ -237,13 +238,13 @@ async def _run_batch_test():
             if res["ok"]:
                 working.append(p)
                 # Update DB status
-                db.update_proxy(p["id"], status="ok",
+                db.update_proxy(p["id"], ordinary_only=True, status="ok",
                                 latency_ms=res["latency_ms"],
                                 last_checked=time.time(),
                                 fail_count=0)
                 log.info("batch-test: proxy %s OK (%dms)", p["id"], res["latency_ms"])
             else:
-                db.update_proxy(p["id"], status=res.get("status", "unhealthy"),
+                db.update_proxy(p["id"], ordinary_only=True, status=res.get("status", "unhealthy"),
                                 last_checked=time.time(),
                                 note=res.get("detail", "batch_fail"))
 
@@ -403,7 +404,7 @@ async def _hot_pool_refresh():
                 p["hot_latency"] = res["latency_ms"]
                 working.append(p)
                 # Re-enable and update status in DB for recovered proxies
-                db.update_proxy(p["id"], status="ok", enabled=1,
+                db.update_proxy(p["id"], ordinary_only=True, status="ok", enabled=1,
                                 latency_ms=res["latency_ms"],
                                 last_checked=time.time(), fail_count=0)
         
@@ -555,9 +556,9 @@ async def background_proxy_checker_loop():
                         if isinstance(res, Exception): continue
                         pid, success, lat = res
                         if success:
-                            db.update_proxy(pid, status="ok", latency_ms=lat)
+                            db.update_proxy(pid, ordinary_only=True, status="ok", latency_ms=lat)
                         else:
-                            db.update_proxy(pid, status="unhealthy")
+                            db.update_proxy(pid, ordinary_only=True, status="unhealthy")
         except Exception as e:
             log.warning("Scanner error: %s", type(e).__name__)
             

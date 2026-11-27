@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for the PRIMARY-FIRST routing hierarchy (Boss, 2026-09-15).
-
-Boss's rule, in his words: "primary set hai wo primary rehna chahiye \u2014 wo open
-hai ya nahi usse fark nahi padta... native nahi jayega, hamesha jo primary hai
-wo primary hai". And for the fallthrough: "primary agar fail ho jaye to wo
-pehle anthropic wale ko try karega... lekin agar saara OpenAI fail ho gaya"
-\u2014 i.e. after the primary, NATIVE-dialect endpoints come next, and only when
-those are exhausted do the format-translated ones get tried.
+"""Regression tests for primary-first routing.
 
 Expected order for a client dialect K, given a priority-ordered target list
 whose FIRST entry is the operator's primary:

@@ -156,7 +156,7 @@ async def _run_tool(name, args):
                 return {"error": "no such proxy"}
             endpoint = db.get_setting("endpoint", "https://agentrouter.org")
             res = await proxy_pool.health_check(p["url"], endpoint)
-            db.update_proxy(p["id"], status=res["status"], exit_ip=res.get("exit_ip", ""),
+            db.update_proxy(p["id"], ordinary_only=True, status=res["status"], exit_ip=res.get("exit_ip", ""),
                             latency_ms=res.get("latency_ms", 0), last_checked=time.time(),
                             note=res.get("detail", ""))
             return {"ok": res["ok"], "status": res["status"], "exit_ip": res.get("exit_ip", "")}
@@ -254,7 +254,7 @@ async def _run_tool(name, args):
             results = await asyncio.gather(*[check(p) for p in rows])
             passed = failed = 0
             for p, res in results:
-                db.update_proxy(p["id"], status=res.get("status", "unhealthy"),
+                db.update_proxy(p["id"], ordinary_only=True, status=res.get("status", "unhealthy"),
                                 exit_ip=res.get("exit_ip", ""),
                                 latency_ms=res.get("latency_ms", 0), last_checked=time.time(),
                                 note=(res.get("detail") or "")[:200])
@@ -372,9 +372,7 @@ def _brain_config(cfg):
         }
     # Default: route through THIS gateway on loopback, so the assistant inherits the
     # whole endpoint/proxy/failover chain the operator has configured.
-    # The port was hardcoded to 8787, which meant every instance on another port
-    # (staging 9787, preview 9790) pointed its assistant at a different gateway  -  or at
-    # nothing at all. Read the port this process is actually serving.
+    # Use the configured port so the assistant reaches this instance.
     gk = db.get_setting("gateway_key", "")
     port = os.environ.get("PORT", "8787")
     return {

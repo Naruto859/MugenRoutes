@@ -1,10 +1,6 @@
 """Seed the gateway DB with endpoint, key, and the proxy list.
 
-Run from the repository root. Pass the key/endpoint via env so nothing secret is
-hard-coded in source:
-
-    GATEWAY_KEY=sk-xxx python3 seed.py
-    GATEWAY_KEY=sk-xxx GATEWAY_ENDPOINT=https://agentrouter.org python3 seed.py
+Set the initial credentials in the shell environment before running seed.py.
 """
 import os
 from app import db

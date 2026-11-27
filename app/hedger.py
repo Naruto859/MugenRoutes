@@ -72,7 +72,7 @@ async def test_proxy(proxy_url, target_host, target_port):
     writer = None
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(proxy_host, proxy_port), timeout=timeout_sec)
-        # TCP keepalive on the hedger's OWN socket to the proxy (Ciel, 2026-09-05).
+        # Apply TCP keepalive to the hedger's own connection to the proxy.
         #
         # forwarder._keepalive_opts() only reaches the socket httpx opens  -  and when
         # more than one proxy is raced, that socket goes to 127.0.0.1:<hedger>, i.e.
