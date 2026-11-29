@@ -190,6 +190,7 @@ CREATE TABLE endpoints_new (
     webshare_api_key          TEXT DEFAULT '',
     key_failover_keywords TEXT DEFAULT '',
     extra_keys TEXT DEFAULT '[]',
+    key_revision INTEGER NOT NULL DEFAULT 0,
     fx_flags TEXT DEFAULT '',
     fx_upstream_streaming INTEGER DEFAULT 1,
     strip_cross_resource_responses_ids INTEGER NOT NULL DEFAULT 1,
@@ -439,6 +440,8 @@ def _init(c):
         # carries its own quota upstream, so exhausting one should move to the next
         # rather than abandoning the provider.
         c.execute("ALTER TABLE endpoints ADD COLUMN extra_keys TEXT DEFAULT '[]'")
+    if "key_revision" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN key_revision INTEGER NOT NULL DEFAULT 0")
     if "fx_flags" not in ecols:
         # Per-endpoint failure diagnosis overrides as a JSON object.
         # An empty value inherits the global defaults.
@@ -470,6 +473,12 @@ def _init(c):
             endpoint_id INTEGER NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
             key_hash TEXT NOT NULL,
             exhausted_until REAL NOT NULL,
+            PRIMARY KEY (endpoint_id, key_hash)
+        );
+        CREATE TABLE IF NOT EXISTS endpoint_key_reset_revision (
+            endpoint_id INTEGER NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
+            key_hash TEXT NOT NULL,
+            revision INTEGER NOT NULL,
             PRIMARY KEY (endpoint_id, key_hash)
         );
         CREATE TABLE IF NOT EXISTS webshare_replacement_state (
@@ -1045,44 +1054,90 @@ def endpoint_key_state(eid, now):
         return dict(state) if state else {}, dict(exhausted.fetchall())
 
 
-def select_endpoint_key(eid, hashes, now, failed_hash=None, until=None):
+def endpoint_key_attempt_revision(eid, revision):
+    """Use a newer targeted-reset revision without adopting a newer key list."""
+    with _lock:
+        row = conn().execute(
+            "SELECT e.key_revision, r.revision FROM endpoints e LEFT JOIN endpoint_key_reset_revision r "
+            "ON r.endpoint_id=e.id AND r.key_hash='' WHERE e.id=?", (eid,)
+        ).fetchone()
+    return row[0] if row and (row[1] or 0) <= revision else revision
+
+
+def select_endpoint_key(eid, hashes, now, failed_hash=None, until=None, *, prefer_first=False, excluded=(),
+                        key_revision=None):
     with _lock, conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        if not c.execute("SELECT 1 FROM endpoints WHERE id=?", (eid,)).fetchone():
-            return next((key for key in hashes if key != failed_hash), None), None
-        if failed_hash is not None:
+        endpoint = c.execute("SELECT key_revision FROM endpoints WHERE id=?", (eid,)).fetchone()
+        if not endpoint:
+            return next((key for key in hashes if key not in excluded and key != failed_hash), None), None
+        current = key_revision is None or endpoint[0] == key_revision
+        can_record = current
+        if not current and failed_hash is not None:
+            revision = c.execute(
+                "SELECT max(revision) FROM endpoint_key_reset_revision WHERE endpoint_id=? AND key_hash IN ('',?)",
+                (eid, failed_hash),
+            ).fetchone()[0]
+            can_record = (revision or 0) <= key_revision
+        if can_record and failed_hash is not None:
             c.execute("INSERT INTO endpoint_key_exhaustion VALUES (?,?,?) ON CONFLICT(endpoint_id,key_hash) "
                       "DO UPDATE SET exhausted_until=max(exhausted_until,excluded.exhausted_until)",
                       (eid, failed_hash, until))
         blocked = dict(c.execute("SELECT key_hash,exhausted_until FROM endpoint_key_exhaustion "
                                  "WHERE endpoint_id=? AND exhausted_until>?", (eid, now)).fetchall())
         row = c.execute("SELECT active_hash FROM endpoint_key_state WHERE endpoint_id=?", (eid,)).fetchone()
-        healthy = [key for key in hashes if key not in blocked]
+        healthy = [key for key in hashes if key not in blocked and key not in excluded]
         if not healthy:
-            return None, min((blocked[key] for key in hashes if key in blocked), default=None)
-        chosen = row[0] if row and row[0] in healthy else healthy[0]
+            until = min(blocked[key] for key in hashes) if hashes and all(key in blocked for key in hashes) else None
+            return None, until
+        chosen = row[0] if not prefer_first and row and row[0] in healthy else healthy[0]
+        if not current:
+            return chosen, None
         c.execute("INSERT INTO endpoint_key_state(endpoint_id,active_hash) VALUES (?,?) "
                   "ON CONFLICT(endpoint_id) DO UPDATE SET active_hash=excluded.active_hash "
                   "WHERE active_hash!=excluded.active_hash", (eid, chosen))
         return chosen, None
 
 
-def record_endpoint_exit(eid, key_hash, exit_ip, provider_scope):
+def record_endpoint_exit(eid, key_hash, exit_ip, provider_scope, *, key_revision=None):
     with _lock, conn() as c:
         c.execute("UPDATE endpoint_key_state SET routed_hash=?,exit_ip=?,provider_scope=? "
                   "WHERE endpoint_id=? AND active_hash=? AND "
-                  "(routed_hash!=? OR exit_ip!=? OR provider_scope!=?)",
-                  (key_hash, exit_ip, provider_scope, eid, key_hash, key_hash, exit_ip, provider_scope))
+                  "(routed_hash!=? OR exit_ip!=? OR provider_scope!=?) "
+                  "AND (? IS NULL OR EXISTS (SELECT 1 FROM endpoints WHERE id=? AND key_revision=?))",
+                  (key_hash, exit_ip, provider_scope, eid, key_hash, key_hash, exit_ip, provider_scope,
+                   key_revision, eid, key_revision))
 
 
-def reset_endpoint_keys(eid):
-    with _lock, conn() as c:
-        c.execute("DELETE FROM endpoint_key_exhaustion WHERE endpoint_id=?", (eid,))
-
-
-def promote_endpoint_key(eid, index):
+def reset_endpoint_keys(eid, key_hash=None, *, key_revision=None):
     with _lock, conn() as c:
         c.execute("BEGIN IMMEDIATE")
+        _check_key_revision(c, eid, key_revision)
+        if key_hash is None:
+            c.execute("DELETE FROM endpoint_key_exhaustion WHERE endpoint_id=?", (eid,))
+        else:
+            c.execute("DELETE FROM endpoint_key_exhaustion WHERE endpoint_id=? AND key_hash=?", (eid, key_hash))
+        c.execute("UPDATE endpoints SET key_revision=key_revision+1 WHERE id=?", (eid,))
+        _invalidate_key_outcomes(c, eid, key_hash)
+
+
+def _invalidate_key_outcomes(c, eid, key_hash=None):
+    if key_hash is None:
+        c.execute("DELETE FROM endpoint_key_reset_revision WHERE endpoint_id=?", (eid,))
+    c.execute("INSERT OR REPLACE INTO endpoint_key_reset_revision "
+              "SELECT id,?,key_revision FROM endpoints WHERE id=?", (key_hash or "", eid))
+
+
+def clear_endpoint_exhausted(eid, key_revision):
+    with _lock, conn() as c:
+        return c.execute("UPDATE endpoints SET status='unknown' "
+                         "WHERE id=? AND key_revision=? AND status='exhausted'", (eid, key_revision)).rowcount
+
+
+def promote_endpoint_key(eid, index, *, key_revision=None):
+    with _lock, conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        _check_key_revision(c, eid, key_revision)
         row = c.execute("SELECT api_key,extra_keys FROM endpoints WHERE id=?", (eid,)).fetchone()
         if not row:
             return False
@@ -1095,7 +1150,9 @@ def promote_endpoint_key(eid, index):
             return False
         if row[0] and row[0] != primary:
             extra.insert(0, row[0])
-        c.execute("UPDATE endpoints SET api_key=?,extra_keys=? WHERE id=?", (primary, json.dumps(extra), eid))
+        c.execute("UPDATE endpoints SET api_key=?,extra_keys=?,key_revision=key_revision+1 WHERE id=?",
+                  (primary, json.dumps(extra), eid))
+        _invalidate_key_outcomes(c, eid)
         return True
 
 
@@ -1140,7 +1197,18 @@ def add_endpoint(url, api_mode="anthropic_messages", api_key="", model_override=
         return (1 if cur.rowcount else 0), cur.lastrowid
 
 
-def update_endpoint(eid, **fields):
+class EndpointKeysChanged(ValueError):
+    pass
+
+
+def _check_key_revision(c, eid, expected):
+    if expected is not None:
+        row = c.execute("SELECT key_revision FROM endpoints WHERE id=?", (eid,)).fetchone()
+        if not row or row[0] != expected:
+            raise EndpointKeysChanged("Saved API keys changed. Reopen Endpoint Settings and try again.")
+
+
+def update_endpoint(eid, *, key_revision=None, **fields):
     allowed_ENDPOINT_COLS = {"url", "api_mode", "api_key", "enabled", "priority", "status", "note", "is_primary", "name", "model_override", "failover_trigger_keywords", "endpoint_failover_keywords", "scrape_do_token", "custom_proxies", "proxy_priority", "proxy_fallback", "extra_keys", "key_failover_keywords", "fx_flags", "fx_upstream_streaming", "translation_config"}
     allowed_ENDPOINT_COLS.update({"use_webshare_proxy", "webshare_auto_switch_on_key_change", "webshare_api_key",
                                   "strip_cross_resource_responses_ids", "daily_key_reset_ist"})
@@ -1155,11 +1223,17 @@ def update_endpoint(eid, **fields):
         raise ValueError("Daily key reset time must be HH:MM IST")
     if not fields:
         return
-    cols = ", ".join(f"{k}=?" for k in fields)
-    with _lock:
-        c = conn()
+    with _lock, conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        _check_key_revision(c, eid, key_revision)
+        if "api_key" in fields or "extra_keys" in fields:
+            row = c.execute("SELECT api_key,extra_keys,key_revision FROM endpoints WHERE id=?", (eid,)).fetchone()
+            if row and any(row[key] != fields[key] for key in ("api_key", "extra_keys") if key in fields):
+                fields["key_revision"] = row["key_revision"] + 1
+        cols = ", ".join(f"{k}=?" for k in fields)
         c.execute(f"UPDATE endpoints SET {cols} WHERE id=?", list(fields.values()) + [eid])
-        c.commit()
+        if "key_revision" in fields:
+            _invalidate_key_outcomes(c, eid)
 
 
 def delete_endpoint(eid):

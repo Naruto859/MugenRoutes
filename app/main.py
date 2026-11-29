@@ -150,13 +150,8 @@ def _keep_secret_if_masked(payload: dict, stored: str, field: str = "api_key") -
 
 
 def _unmask_extra_keys(payload: dict, stored_extra: str) -> None:
-    """Restore masked entries in an ``extra_keys`` JSON list to their stored value.
-
-    The dashboard renders each spare key as ``\u2022\u2022\u2022\u2022last4``. On save, masked
-    entries are matched back to the stored key by their last-4 and substituted;
-    genuinely new (unmasked) entries are kept as typed. Unmatchable masked
-    entries are dropped rather than persisted as a useless mask.
-    """
+    """Restore saved keys by row index, or by matching masks for legacy clients."""
+    indices = payload.pop("extra_key_indices", None)
     if "extra_keys" not in payload:
         return
     try:
@@ -168,17 +163,29 @@ def _unmask_extra_keys(payload: dict, stored_extra: str) -> None:
     if not isinstance(submitted, list):
         payload.pop("extra_keys", None)
         return
-    by_last4 = {}
-    for real in stored if isinstance(stored, list) else []:
+    stored = stored if isinstance(stored, list) else []
+    by_mask = {}
+    by_suffix = {}
+    for real in stored:
         if isinstance(real, str) and real:
-            by_last4[real[-4:]] = real
+            by_mask.setdefault(_mask_secret(real), []).append(real)
+            by_suffix.setdefault(real[-4:] if len(real) > 4 else "", []).append(real)
     out = []
-    for entry in submitted:
+    for i, entry in enumerate(submitted):
         if _is_masked(entry):
-            real = by_last4.get(entry.lstrip("\u2022"))
-            if real:
-                out.append(real)
-            # else: drop an unmatchable mask instead of storing garbage
+            if indices is not None:
+                index = indices[i] if isinstance(indices, list) and i < len(indices) else None
+                if type(index) is not int or not 0 <= index < len(stored) or _mask_secret(stored[index]) != entry:
+                    raise HTTPException(409, "Saved API keys changed. Reopen Endpoint Settings and try again.")
+                out.append(stored[index])
+            else:
+                suffix = entry.lstrip("\u2022")
+                matches = (by_suffix.get(suffix) if len(entry) - len(suffix) == len(_MASK_PREFIX)
+                           else by_mask.get(entry))
+                if matches:
+                    if any(key != matches[0] for key in matches):
+                        raise HTTPException(409, "Several saved keys share this mask. Reopen Endpoint Settings and try again.")
+                    out.append(matches[0])
         elif isinstance(entry, str) and entry:
             out.append(entry)
     payload["extra_keys"] = json.dumps(out)
@@ -484,6 +491,9 @@ async def endpoint_add(payload: dict, x_admin_token: str = Header(default="")):
         raise HTTPException(400, "endpoint must be an http(s) URL")
     mode = payload.get("api_mode", "anthropic_messages")
     fields = _validated_endpoint_fields(payload)
+    _unmask_extra_keys(payload, "[]")
+    if "extra_keys" in payload:
+        fields["extra_keys"] = payload["extra_keys"]
     await _import_endpoint_webshare(fields)
     added, eid = db.add_endpoint(url, mode, payload.get("api_key", ""),
                                  payload.get("model_override", ""),
@@ -507,7 +517,14 @@ async def endpoint_update(payload: dict, x_admin_token: str = Header(default="")
     # and posts them back on every save. Never let a masked echo overwrite the
     # real stored secret  -  a save that only changed the model would otherwise
     # destroy the endpoint's API key.
-    current = db.get_endpoint(eid) or {}
+    current = db.get_endpoint(eid)
+    if not current:
+        raise HTTPException(404, "Endpoint not found")
+    if "extra_key_indices" in payload and "key_revision" not in payload:
+        raise HTTPException(400, "A saved key revision is required")
+    revision = payload.pop("key_revision", current["key_revision"])
+    if type(revision) is not int or revision != current["key_revision"]:
+        raise HTTPException(409, "Saved API keys changed. Reopen Endpoint Settings and try again.")
     _keep_secret_if_masked(payload, current.get("api_key", ""))
     _keep_secret_if_masked(payload, current.get("scrape_do_token", ""),
                            field="scrape_do_token")
@@ -515,25 +532,44 @@ async def endpoint_update(payload: dict, x_admin_token: str = Header(default="")
                            field="webshare_api_key")
     _unmask_extra_keys(payload, current.get("extra_keys", ""))
     fields = _validated_endpoint_fields(payload)
-    if current and ("use_webshare_proxy" in fields or "webshare_api_key" in fields):
+    if "use_webshare_proxy" in fields or "webshare_api_key" in fields:
         await _import_endpoint_webshare(dict(current, **fields))
     payload.update(fields)
-    db.update_endpoint(eid, **payload)
-    return {"ok": True}
+    try:
+        db.update_endpoint(eid, key_revision=revision, **payload)
+    except db.EndpointKeysChanged as exc:
+        raise HTTPException(409, str(exc)) from None
+    row = db.get_endpoint(eid)
+    if not row:
+        raise HTTPException(404, "Endpoint not found")
+    await forwarder.reconcile_endpoint_keys(row, prefer_primary=row["api_key"] != current.get("api_key"),
+                                           resolve_proxy=True)
+    row = db.get_endpoint(eid)
+    if not row:
+        raise HTTPException(404, "Endpoint not found")
+    return {"ok": True, "endpoint": _sanitize_endpoint(row)}
+
+
+def _saved_endpoint_keys(row):
+    primary = row.get("api_key") or db.get_setting("gateway_key", "")
+    try:
+        spares = json.loads(row.get("extra_keys") or "[]")
+    except (ValueError, TypeError):
+        spares = []
+    return [primary] + ([str(key or "").strip() for key in spares] if isinstance(spares, list) else [])
 
 
 def _endpoint_key_view(row):
     state, exhausted = db.endpoint_key_state(row["id"], time.time())
-    primary = row.get("api_key") or db.get_setting("gateway_key", "")
-    try:
-        spares = json.loads(row.get("extra_keys") or "[]")
-    except ValueError:
-        spares = []
-    keys = [primary] + (spares if isinstance(spares, list) else [])
-    active = state.get("active_hash") or webshare.key_fingerprint(primary)
+    saved_keys = _saved_endpoint_keys(row)
+    hashes = [webshare.key_fingerprint(key) for key in saved_keys]
+    eligible = [key_hash for key, key_hash in zip(saved_keys, hashes) if key] or hashes
+    active = state.get("active_hash")
+    if active not in eligible or active in exhausted:
+        active = next((key_hash for key_hash in eligible if key_hash not in exhausted), None)
     return [{"active": key_hash == active and key_hash not in exhausted,
              "exhausted_until": exhausted.get(key_hash)}
-            for key_hash in map(webshare.key_fingerprint, keys)]
+            for key_hash in hashes]
 
 
 @app.get("/admin/endpoint/{eid}/key-status")
@@ -542,17 +578,35 @@ async def endpoint_key_status(eid: int, x_admin_token: str = Header(default=""))
     row = db.get_endpoint(eid)
     if not row:
         raise HTTPException(404, "Endpoint not found")
-    return {"keys": _endpoint_key_view(row)}
+    return {"keys": _endpoint_key_view(row), "key_revision": row["key_revision"]}
 
 
 @app.post("/admin/endpoint/key-reset")
 async def endpoint_key_reset(payload: dict, x_admin_token: str = Header(default="")):
     _require_admin(x_admin_token)
     eid = _need_int(payload, "id")
-    if not db.get_endpoint(eid):
+    row = db.get_endpoint(eid)
+    if not row:
         raise HTTPException(404, "Endpoint not found")
-    db.reset_endpoint_keys(eid)
-    return {"ok": True}
+    key_hash = None
+    revision = payload.get("key_revision")
+    if "key_revision" in payload and type(revision) is not int:
+        raise HTTPException(400, "Invalid saved key revision")
+    if "index" in payload:
+        keys = _saved_endpoint_keys(row)
+        index = payload["index"]
+        if type(index) is not int or not 0 <= index < len(keys):
+            raise HTTPException(400, "Invalid saved key index")
+        if revision is None:
+            raise HTTPException(400, "A saved key revision is required")
+        key_hash = webshare.key_fingerprint(keys[index])
+    try:
+        db.reset_endpoint_keys(eid, key_hash, key_revision=revision)
+    except db.EndpointKeysChanged as exc:
+        raise HTTPException(409, str(exc)) from None
+    row = db.get_endpoint(eid)
+    await forwarder.reconcile_endpoint_keys(row)
+    return {"ok": True, "key_revision": row["key_revision"]}
 
 
 @app.post("/admin/endpoint/key-primary")
@@ -560,9 +614,19 @@ async def endpoint_key_primary(payload: dict, x_admin_token: str = Header(defaul
     _require_admin(x_admin_token)
     eid = _need_int(payload, "id")
     index = payload.get("index")
-    if type(index) is not int or not db.promote_endpoint_key(eid, index):
+    try:
+        promoted = type(index) is int and db.promote_endpoint_key(eid, index, key_revision=payload.get("key_revision"))
+    except db.EndpointKeysChanged as exc:
+        raise HTTPException(409, str(exc)) from None
+    if not promoted:
         raise HTTPException(400, "Invalid saved spare key")
-    return {"endpoint": _sanitize_endpoint(db.get_endpoint(eid))}
+    row = db.get_endpoint(eid)
+    await forwarder.reconcile_endpoint_keys(row, prefer_primary=True, resolve_proxy=True)
+    current = db.get_endpoint(eid)
+    if not current:
+        raise HTTPException(404, "Endpoint not found")
+    return {"endpoint": _sanitize_endpoint(current),
+            "keys_changed_again": current["key_revision"] != row["key_revision"]}
 
 
 @app.post("/admin/endpoint/key")
@@ -583,6 +647,8 @@ async def endpoint_reveal_key(payload: dict, x_admin_token: str = Header(default
     row = db.get_endpoint(eid)
     if not row:
         raise HTTPException(404, "no such endpoint")
+    if "key_revision" in payload and payload["key_revision"] != row["key_revision"]:
+        raise HTTPException(409, "Saved API keys changed. Reopen Endpoint Settings and try again.")
     try:
         extra = json.loads(row.get("extra_keys") or "[]")
         if not isinstance(extra, list):
@@ -818,7 +884,7 @@ async def endpoint_test(payload: dict, x_admin_token: str = Header(default="")):
                     stored = k
                     break
         raw_key = stored
-    key = raw_key or db.get_setting("upstream_key") or db.get_setting("gateway_key", "")
+    key = raw_key or (db.get_setting("upstream_key") if endpoint is None else "") or db.get_setting("gateway_key", "")
     model = payload.get("model") or db.get_setting("model_note", "claude-sonnet-4-6")
     msg = payload.get("message", "Reply with exactly: OK")
     history = payload.get("history")

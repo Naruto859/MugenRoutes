@@ -33,7 +33,7 @@ from .log_safety import (
     mask_api_key_prefix, redact_json, redact_known_secrets, redact_response_bytes,
     sanitize_log_fields, sanitize_log_text,
 )
-from .stream_guard import SSEMonitor, UpstreamStreamError, buffer_sse, error_sse
+from .stream_guard import SSEMonitor, UpstreamStreamError, _MAX_SSE_FRAME_BYTES, buffer_sse, error_sse
 from . import hinglish, webshare
 
 # ---------------------------------------------------------------------------
@@ -93,6 +93,7 @@ def _ded_cooldown_sec():
 # recoverable request into a hard failure. Worst case it costs the same as today.
 # ---------------------------------------------------------------------------
 _EP_COOLDOWN = {}
+_EP_KEY_COOLDOWN = set()
 
 # Failures that are properties of the ENDPOINT and will repeat immediately.
 # Deliberately excludes size/context refusals (a property of the payload, so the
@@ -120,7 +121,16 @@ def _note_endpoint_reject(tgt, text):
         return
     d = (text or "").lower()
     if any(m in d for m in _EP_COOLDOWN_MARKERS):
+        key_failure = _confirms_key_exhaustion(d) or _confirms_key_auth_refusal(d)
+        if key_failure and tgt.get("key_revision") is not None:
+            current = db.get_endpoint(tgt["id"])
+            if not current or current["key_revision"] != tgt["key_revision"]:
+                return
         _EP_COOLDOWN[tgt["id"]] = time.time() + _ep_cooldown_sec()
+        if key_failure:
+            _EP_KEY_COOLDOWN.add(tgt["id"])
+        else:
+            _EP_KEY_COOLDOWN.discard(tgt["id"])
 
 
 def _ep_in_cooldown(eid):
@@ -129,6 +139,7 @@ def _ep_in_cooldown(eid):
         return False
     if until <= time.time():
         _EP_COOLDOWN.pop(eid, None)
+        _EP_KEY_COOLDOWN.discard(eid)
         return False
     return True
 
@@ -233,11 +244,14 @@ def _resolve_candidates(tgt, attempted_pids, max_needed, attempt_idx=None):
     raw_dedicated = _get_dedicated_candidates(tgt, 99)
     selected_webshare_ids = {p["id"] for p in tgt.get("_webshare_candidates") or []}
     def allowed(candidate):
+        if tgt.get("_secure_proxy_auth") and candidate["id"] != "__direct__":
+            proxy_url = urlsplit(candidate["url"])
+            if proxy_url.username is not None and proxy_url.scheme != "https":
+                tgt["_blocked_proxy_auth"] = True
+                return False
         return not webshare.is_webshare_proxy(candidate) or (
             webshare.enabled(tgt.get("use_webshare_proxy")) and candidate["id"] in selected_webshare_ids)
     dedicated = [p for p in normalize_candidates(raw_dedicated, strict=False) if allowed(p)]
-    configured_dedicated = (bool(raw_dedicated) or tgt.get("custom_proxies") not in (None, "", "[]")
-                            or webshare.enabled(tgt.get("use_webshare_proxy")))
 
     # 1. Try dedicated proxies first, ONE AT A TIME (no hedging for premium proxies).
     # A proxy in cooldown is skipped  -  see note_dedicated_failure.
@@ -254,19 +268,9 @@ def _resolve_candidates(tgt, attempted_pids, max_needed, attempt_idx=None):
     if fallback == 1:
         pool = [p for p in normalize_candidates(
             proxy_pool.ordered_for_request(max_needed * 3), strict=False
-        ) if p["id"] not in attempted_pids and allowed(p)]
+        ) if p["id"] != "__direct__" and p["id"] not in attempted_pids and allowed(p)]
         if pool:
             return pool[:max_needed]
-
-    # 3. Fallback to free pool is disabled (fallback == 0) OR free pool had no live proxies:
-    if not dedicated and configured_dedicated:
-        # Invalid dedicated configuration must fail over, never silently route direct.
-        return []
-    if not dedicated:
-        # Operator configured NO dedicated proxies and disabled free pool fallback:
-        # Route directly through this server's own network connection (no proxy).
-        # Direct can be retried up to max_retries.
-        return [{"id": "__direct__", "url": ""}] if fallback == 0 else []
 
     # Dedicated proxies exist, but all have been tried in this request (or are in cooldown)
     # and free pool fallback is disabled.
@@ -278,7 +282,7 @@ def _resolve_candidates(tgt, attempted_pids, max_needed, attempt_idx=None):
         idx = (attempt_idx if attempt_idx is not None else len(attempted_pids)) % len(retry_pool)
         return [retry_pool[idx]]
 
-    return [{"id": "__direct__", "url": ""}]
+    return []
 
 
 async def _route_candidates(tgt, attempted_pids, max_needed, attempt_idx=None,
@@ -305,19 +309,20 @@ async def _route_candidates(tgt, attempted_pids, max_needed, attempt_idx=None,
             avoid_ip=avoid_ip if auto else None)
     except webshare.WebshareUnavailableError as exc:
         tgt["_webshare_error"] = str(exc)
-        if switched and auto:
-            return []
         selected = []
     except webshare.WebshareRoutingError as exc:
         tgt["_webshare_error"] = str(exc)
         return []
     routing_tgt = dict(tgt, _webshare_candidates=selected)
-    candidates = (selected if switched and auto
+    candidates = (selected if selected and switched and auto and not tgt.get("_secure_proxy_auth")
                   else _resolve_candidates(routing_tgt, attempted_pids, max_needed, attempt_idx=attempt_idx))
+    if routing_tgt.get("_blocked_proxy_auth"):
+        tgt["_blocked_proxy_auth"] = True
     if candidates and webshare.is_webshare_proxy(candidates[0]):
         route_state.update(endpoint=endpoint, key=fingerprint, exit_ip=candidates[0].get("exit_ip"))
         if persist_exit and auto and tgt.get("id") and "daily_key_reset_ist" in tgt:
-            db.record_endpoint_exit(tgt["id"], fingerprint, route_state["exit_ip"], webshare.provider_scope_id(tgt))
+            db.record_endpoint_exit(tgt["id"], fingerprint, route_state["exit_ip"],
+                                    webshare.provider_scope_id(tgt), key_revision=tgt.get("key_revision"))
     return candidates
 
 
@@ -833,20 +838,29 @@ def _endpoint_keys(e, s):
     Exhausting one key should move to the next key for the SAME provider before the
     provider is abandoned.
     """
-    keys = []
     primary = e.get("api_key") or s.get("gateway_key", "")
-    if primary:
-        keys.append(primary)
     try:
         extra = json.loads(e.get("extra_keys") or "[]")
     except (TypeError, ValueError):
         extra = []
+    keys = [primary]
     if isinstance(extra, list):
-        for k in extra:
-            k = str(k or "").strip()
-            if k and k not in keys:
-                keys.append(k)
-    return keys or [""]
+        keys.extend(str(key or "").strip() for key in extra)
+    return list(dict.fromkeys(key for key in keys if key)) or [""]
+
+
+async def reconcile_endpoint_keys(row, *, prefer_primary=False, resolve_proxy=False):
+    keys = _endpoint_keys(row, {"gateway_key": db.get_setting("gateway_key", "")})
+    keys_by_hash = {webshare.key_fingerprint(key): key for key in keys}
+    chosen, _ = db.select_endpoint_key(
+        row["id"], keys_by_hash, time.time(), prefer_first=prefer_primary, key_revision=row["key_revision"])
+    if chosen is not None:
+        was_exhausted = db.clear_endpoint_exhausted(row["id"], row["key_revision"])
+        if was_exhausted or row["id"] in _EP_KEY_COOLDOWN:
+            _EP_COOLDOWN.pop(row["id"], None)
+            _EP_KEY_COOLDOWN.discard(row["id"])
+        if resolve_proxy and webshare.enabled(row.get("use_webshare_proxy")):
+            await _route_candidates(dict(row, keys=keys), set(), 1, api_key=keys_by_hash[chosen], persist_exit=False)
 
 
 def _label(e):
@@ -894,6 +908,7 @@ def _targets(s):
             "base": e["url"].rstrip("/"),
             "key": e.get("api_key") or s.get("gateway_key", ""),
             "keys": _endpoint_keys(e, s),
+            "key_revision": e.get("key_revision"),
             "mode": mode,
             "agentrouter": False,
             "id": e.get("id"),
@@ -931,12 +946,11 @@ def _targets(s):
     return out
 
 
-def _should_rotate_key(tgt, detail):
+def _should_rotate_key(tgt, detail, *, tried=()):
     """True when this failure should be retried on the endpoint's NEXT key.
 
-    Empty `key_failover_keywords` means "any refusal rotates" \u2014 the sensible default
-    for someone who just added a spare key and expects it to be used. A non-empty list
-    narrows rotation to those phrases only.
+    Empty key rules allow quota, authentication and eligible client refusals.
+    Explicit rules select which upstream refusals can exhaust a key.
 
     Endpoint-switch triggers always win: a refusal that a different key would repeat
     (blocked content, unknown model) must not burn every key first.
@@ -953,9 +967,11 @@ def _should_rotate_key(tgt, detail):
     ep_kws = [k.strip() for k in (tgt.get("endpoint_failover_keywords") or "").split(",") if k.strip()]
     if _match_failover(ep_kws, status, d, tgt):
         return False
-    rules = [k.strip() for k in (tgt.get("key_failover_keywords") or "").split(",") if k.strip()]
+    rules = _key_rotation_rules(tgt)
     if not rules:
-        return len(tgt.get("keys") or []) > 1 and (status >= 400 or "quota" in d.lower())
+        return _confirms_key_exhaustion(d) or (
+            len(tgt.get("keys") or []) > 1
+            and (_confirms_key_auth_refusal(d) or (400 <= status < 500 and len(tried) < 1)))
     return _match_failover(rules, status, d, tgt)
 
 
@@ -966,18 +982,51 @@ def _key_time(timestamp):
     return datetime.fromtimestamp(timestamp, _IST).strftime("%H:%M IST")
 
 
-def _select_key(tgt, keys, failed=None, *, refusal=None):
+def _target_reset_time(tgt, *, current=False):
+    if not tgt.get("id") or "daily_key_reset_ist" not in tgt:
+        return None
+    keys = tgt.get("keys") or [tgt.get("key", "")]
+    if current:
+        row = db.get_endpoint(tgt["id"])
+        if not row:
+            return None
+        keys = _endpoint_keys(row, {"gateway_key": db.get_setting("gateway_key", "")})
+    _, blocked = db.endpoint_key_state(tgt["id"], time.time())
+    hashes = [webshare.key_fingerprint(key) for key in keys]
+    if all(key_hash in blocked for key_hash in hashes):
+        return min(blocked[key_hash] for key_hash in hashes)
+    return None
+
+
+def _fleet_key_exhaustion(targets):
+    resets = [_target_reset_time(target, current=True) for target in targets]
+    if resets and all(reset is not None for reset in resets):
+        return f"All keys exhausted until {_key_time(min(resets))}"
+    return ""
+
+
+def _select_key(tgt, keys, failed=None, *, refusal=None, tried=None):
     eid = tgt.get("id")
-    if not eid or "daily_key_reset_ist" not in tgt:
-        index = keys.index(failed) + 1 if failed is not None else 0
-        return (keys[index], "") if index < len(keys) else (None, "All keys exhausted")
-    now = time.time()
+    tried = tried if tried is not None else set()
+    if failed is not None:
+        tried.add(webshare.key_fingerprint(failed))
+    auth_refusal = refusal is not None and _confirms_key_auth_refusal(refusal)
     keys_by_hash = {webshare.key_fingerprint(key): key for key in keys}
+    if not eid or "daily_key_reset_ist" not in tgt:
+        next_key = next((key for key_hash, key in keys_by_hash.items() if key_hash not in tried), None)
+        return next_key, "" if next_key is not None else "No additional key for this attempt"
+    now = time.time()
     failed_hash, reset_at = None, None
-    if failed is not None and refusal is not None and not _confirms_key_exhaustion(refusal):
+    if failed is not None and refusal is not None and not _rotation_exhausts_key(tgt, refusal):
+        if auth_refusal:
+            chosen, _ = db.select_endpoint_key(eid, keys_by_hash, now, excluded=tried,
+                                               key_revision=tgt.get("key_revision"))
+            if chosen is not None:
+                return keys_by_hash[chosen], ""
+            return None, "No additional key for this attempt"
         _, exhausted = db.endpoint_key_state(eid, now)
-        remaining = keys[keys.index(failed) + 1:]
-        next_key = next((key for key in remaining if webshare.key_fingerprint(key) not in exhausted), None)
+        next_key = next((key for key_hash, key in keys_by_hash.items()
+                         if key_hash not in tried and key_hash not in exhausted), None)
         return next_key, "" if next_key is not None else "No additional key for this attempt"
     if failed is not None:
         failed_hash = webshare.key_fingerprint(failed)
@@ -992,10 +1041,20 @@ def _select_key(tgt, keys, failed=None, *, refusal=None):
             return keys_by_hash[active], ""
         if keys_by_hash.keys() <= exhausted.keys():
             return None, f"All keys exhausted until {_key_time(min(exhausted[key] for key in keys_by_hash))}"
-    chosen, until = db.select_endpoint_key(eid, list(keys_by_hash), now, failed_hash, reset_at)
+    chosen, until = db.select_endpoint_key(eid, keys_by_hash, now, failed_hash, reset_at,
+                                           excluded=tried, key_revision=tgt.get("key_revision"))
     if chosen is not None:
         return keys_by_hash[chosen], ""
-    return None, f"All keys exhausted until {_key_time(until or reset_at or now)}"
+    if until is not None:
+        return None, f"All keys exhausted until {_key_time(until)}"
+    return None, "No additional key for this attempt"
+
+
+def _key_attempt_target(tgt):
+    revision = tgt.get("key_revision")
+    if revision is None:
+        return tgt
+    return dict(tgt, key_revision=db.endpoint_key_attempt_revision(tgt["id"], revision))
 
 
 def _exhausted_result(detail):
@@ -1003,9 +1062,29 @@ def _exhausted_result(detail):
 
 
 def _confirms_key_exhaustion(detail):
-    return bool(re.search(r"quota|insufficient[_ -]?(?:funds|balance|credits?)|"
+    return bool(re.search(r"^402\b|insufficient[_ -]?(?:quota|funds|balance|credits?)|"
+                          r"quota(?:[_ -]limit)?[_ -](?:(?:has been|is)[_ -])?(?:exceeded|exhausted|depleted)|"
+                          r"pre[_ -]consume quota failed|"
                           r"(?:balance|credits?)[_ -]?(?:exhausted|depleted)|\u989d\u5ea6\u4e0d\u8db3",
                           detail, re.I))
+
+
+def _rotation_exhausts_key(tgt, refusal):
+    return bool(_key_rotation_rules(tgt)) or _confirms_key_exhaustion(refusal)
+
+
+def _key_rotation_rules(tgt):
+    return [rule.strip() for rule in (tgt.get("key_failover_keywords") or "").split(",") if rule.strip()]
+
+
+def _confirms_key_auth_refusal(refusal):
+    return bool(re.search(r"^401\b|\b(?:invalid_api_key|authentication_error|invalid_token)\b|"
+                          r"api[ _-]?key[ _-](?:is[ _-])?(?:expired|revoked|disabled|invalid)|"
+                          r"(?:expired|revoked|disabled|invalid)[ _-]api[ _-]?key", refusal, re.I))
+
+
+def _rotate_past_proxy_rule(tgt, refusal):
+    return (_confirms_key_auth_refusal(refusal) or _rotation_exhausts_key(tgt, refusal)) and _should_rotate_key(tgt, refusal)
 
 
 _GENERATION_ROUTES = {"anthropic": "/messages", "openai": "/chat/completions",
@@ -1358,6 +1437,41 @@ def _parse_block(block):
     return event, data
 
 
+def _key_stream_refusal(tgt, event, data):
+    if not data or data == "[DONE]":
+        return ""
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    return _key_error_object(tgt, obj, event)
+
+
+def _key_error_object(tgt, obj, event=None):
+    response = obj.get("response")
+    error = obj.get("error") or (response.get("error") if isinstance(response, dict) else None)
+    if not error and (event == "error" or obj.get("type") == "error"):
+        error = {field: obj[field] for field in ("message", "code") if field in obj}
+    if not error:
+        return ""
+    error_text = json.dumps(error, ensure_ascii=False)
+    if _request_fatal(400, error_text, tgt):
+        return ""
+    # Error frames arrive on HTTP 200. Numeric rules apply to HTTP refusals.
+    rules = _key_rotation_rules(tgt)
+    if rules and not _match_failover(rules, 200, error_text, tgt):
+        return ""
+    endpoint_rules = (tgt.get("endpoint_failover_keywords") or "").split(",")
+    if _match_failover([rule.strip() for rule in endpoint_rules if rule.strip()], 200, error_text, tgt):
+        return ""
+    auth_refusal = _confirms_key_auth_refusal(error_text)
+    if rules or _confirms_key_exhaustion(error_text) or (auth_refusal and len(tgt.get("keys") or []) > 1):
+        return f"{401 if auth_refusal else 502} {error_text}"
+    return ""
+
+
 # ---------- assemblers: SSE stream -> single final object ----------
 class AnthropicAssembler:
     """Rebuild a /v1/messages Message object from its SSE event stream."""
@@ -1684,6 +1798,8 @@ async def _consume_assemble(candidates, url, headers, body, timeout, kind,
                 # pass it straight through.
                 if r.status_code >= 400 or "text/event-stream" not in ct:
                     raw = await r.aread()
+                    if r.status_code < 300 and (refusal := _key_stream_refusal(tgt or {}, None, raw.decode("utf-8", "replace"))):
+                        return ("respond", int(refusal[:3]), "application/json", raw, refusal, used)
                     # A 2xx whose body is not a usable message is NOT a success.
                     #
                     # Measured 2026-09-02: proxy 192.0.2.205:15182 is an open
@@ -1705,13 +1821,30 @@ async def _consume_assemble(candidates, url, headers, body, timeout, kind,
                        else (ResponsesAssembler() if kind == "responses"
                              else AnthropicAssembler()))
                 buf = b""
+                raw_prefix = bytearray()
+                got_frames = False
                 async for chunk in r.aiter_bytes():
+                    if not got_frames:
+                        raw_prefix.extend(chunk[:_MAX_SSE_FRAME_BYTES - len(raw_prefix)])
                     buf += chunk
-                    frames, buf = translate.iter_sse_frames(buf)
+                    try:
+                        frames, buf = translate.iter_sse_frames(buf, max_frame_bytes=_MAX_SSE_FRAME_BYTES)
+                    except ValueError:
+                        _mark_used_bad(candidates, used, "oversized SSE frame")
+                        return ("retry", "oversized SSE frame", used)
+                    got_frames = got_frames or bool(frames)
                     for ev, data in frames:
+                        if refusal := _key_stream_refusal(tgt or {}, ev, data):
+                            return ("respond", int(refusal[:3]), "application/json", data.encode(), refusal, used)
                         asm.feed(ev, data)
+                if not got_frames:
+                    refusal = _key_stream_refusal(tgt or {}, None, raw_prefix.decode("utf-8", "replace"))
+                    if refusal:
+                        return ("respond", int(refusal[:3]), "application/json", bytes(raw_prefix), refusal, used)
                 if buf.strip():
                     ev, data = _parse_block(buf)
+                    if refusal := _key_stream_refusal(tgt or {}, ev, data):
+                        return ("respond", int(refusal[:3]), "application/json", data.encode(), refusal, used)
                     asm.feed(ev, data)
                 obj = asm.result()
                 if obj is None:
@@ -1719,7 +1852,7 @@ async def _consume_assemble(candidates, url, headers, body, timeout, kind,
                     return ("retry", "empty-stream", used)
                 if kind == "responses" and (obj.get("status") == "failed" or obj.get("error")):
                     return ("respond", 502, "application/json",
-                            json.dumps(obj, ensure_ascii=True).encode(), used)
+                            json.dumps(obj, ensure_ascii=True).encode(), "", used)
                 # Completeness guard: AnthropicAssembler only fills stop_reason/usage on the
                 # final message_delta event. If the upstream stream was cut mid-generation we'd
                 # otherwise return a structurally-incomplete 200 (no stop_reason, empty content,
@@ -1769,49 +1902,12 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
         with db._lock:
             row = db.conn().execute("SELECT * FROM endpoints WHERE url=?", (url,)).fetchone()
             tgt = dict(row) if row else {}
-
-    tried, candidates = set(), []
-    # Walk the chain the same way forward() does, collecting a handful of distinct
-    # proxies to try in order.
-    route_state = {}
-    for _ in range(4):
-        batch = await _route_candidates(tgt, tried, 3, api_key=api_key, route_state=route_state,
-                                        persist_exit=False)
-        if not batch:
-            break
-        for c in batch:
-            if c["id"] not in tried:
-                tried.add(c["id"])
-                candidates.append(c)
-        if len(candidates) >= 4:
-            break
-    candidates = candidates[:4]
-    # Last resort: no proxy at all. This is an ADMIN diagnostic, not routed traffic  -
-    # its whole job is to answer "is this endpoint alive?", and when every proxy is
-    # down the honest answer requires bypassing them. Without this the panel reported
-    # "ConnectError" for endpoints that were actually healthy, which is exactly the
-    # wrong diagnosis. Routed traffic never does this; it keeps using proxies only.
-    if "__direct__" not in tried:
-        candidates.append({"id": "__direct__", "url": ""})
-    # Defence in depth: HTTP header values must be ASCII (httpx encodes them with
-    # the 'ascii' codec). A masked-key echo from the dashboard (" "+last4, the
-    # bullet is U+2022) would otherwise raise UnicodeEncodeError inside every
-    # proxy attempt and surface as a hard error on the Test/Chat widget. The route
-    # layer already de-masks, but never trust a header value here: if the key is
-    # not ASCII-encodable, do not attempt the request  -  report it cleanly instead.
-    try:
-        (api_key or "").encode("ascii")
-    except UnicodeEncodeError:
-        db.add_log(final=1, method="POST", path="endpoint/test", status=0, proxy="",
-                   attempts=0, stream=0, redactions=0, ms=0,
-                   note="test skipped: non-ASCII api key (masked echo?)",
-                   model=model, endpoint=url.replace("https://", "").replace("http://", ""),
-                   source="test", detail="api_key contains non-ASCII characters; not sent")
-        return {"ok": False, "status": 0, "ms": 0, "reply": "",
-                "detail": "This endpoint has no usable saved key for the test "
-                          "(the masked key cannot be sent). Open the endpoint and "
-                          "re-enter its API key, then try again.",
-                "attempts": 0}
+    keys = _endpoint_keys(tgt, {"gateway_key": api_key}) if endpoint is not None else [api_key]
+    tgt = dict(tgt, keys=keys)
+    if endpoint is None:
+        tgt.pop("key_revision", None)
+        tgt.pop("daily_key_reset_ist", None)
+    api_key, detail = _select_key(tgt, keys)
     ep_kind = translate.dialect_of_mode(api_mode)
     openai = (ep_kind == "openai")
     responses = (ep_kind == "responses")
@@ -1826,9 +1922,6 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
         body = translate.request_to("openai", "responses", body)
         body.update(stream=_fx("fx_upstream_streaming", tgt), store=False)
     req = Request({"type": "http", "headers": [(b"content-type", b"application/json")]})
-    headers = _target_headers(req, {"mode": api_mode, "key": api_key})
-    if body.get("stream"):
-        headers["accept"] = "text/event-stream"
     payload = json.dumps(body, ensure_ascii=False).encode()
     # Admin Test/Chat must exercise the endpoint's language policy too. Otherwise
     # the panel can report AgentRouter broken for Hindi while real routed traffic
@@ -1840,8 +1933,7 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
         except ValueError as exc:
             return {"ok": False, "status": 400, "ms": 0, "reply": "", "detail": str(exc), "attempts": 0}
     t0 = time.time()
-    detail = ""
-    last_status = 0
+    last_status = 429 if api_key is None else 0
     last_proxy = ""
     attempt = 0
     key_preview = ""
@@ -1852,17 +1944,47 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
     read_to = float(db.get_setting("admin_test_timeout", "45.0") or 45.0)
     conn_to = float(db.get_setting("connect_timeout", "8") or 8)
     admin_to = httpx.Timeout(connect=conn_to, read=read_to, write=read_to, pool=conn_to)
-    for p in candidates:
+    proxy_attempts = 0
+    route_state = {}
+    tried_proxies, tried_keys = set(), set()
+    while api_key is not None and proxy_attempts < 4:
+        if not api_key.isascii():
+            detail = ("This endpoint has no usable saved key for the test. Open Endpoint "
+                      "Settings and re-enter its API key, then try again.")
+            break
+        candidates = await _route_candidates(tgt, tried_proxies, 1, attempt_idx=proxy_attempts,
+                                             api_key=api_key, route_state=route_state)
+        if not candidates:
+            if not detail or tgt.get("_webshare_error"):
+                detail = tgt.get("_webshare_error") or "No configured proxy route is available"
+            last_status = last_status or 503
+            break
+        p = candidates[0]
+        tried_proxies.add(p["id"])
+        proxy_attempts += 1
         attempt += 1
         direct = p["id"] == "__direct__"
         last_proxy = "direct (no proxy)" if direct else p["url"]
+        headers = _target_headers(req, {"mode": api_mode, "key": api_key})
+        if body.get("stream"):
+            headers["accept"] = "text/event-stream"
         try:
-            client = (httpx.AsyncClient(verify=False, timeout=admin_to, trust_env=False) if direct
-                      else _build_client([p], admin_to))
-            async with client:
+            async with _build_client([p], admin_to) as client:
+                attempt_target = _key_attempt_target(tgt)
                 key_preview = mask_api_key_prefix(api_key)
                 r = await _buffered_proxy_request(client, [p], "POST", full, headers=headers, content=payload)
                 ms = int((time.time() - t0) * 1000)
+                refusal = ""
+                if r.is_success:
+                    if "text/event-stream" in r.headers.get("content-type", ""):
+                        frames, _ = translate.iter_sse_frames(r.content + b"\n\n")
+                        refusal = next((reason for ev, data in frames if (reason := _key_stream_refusal(tgt, ev, data))), "")
+                        if not refusal:
+                            refusal = _key_stream_refusal(tgt, None, r.content.decode("utf-8", "replace"))
+                    else:
+                        refusal = _key_stream_refusal(tgt, None, r.content.decode("utf-8", "replace"))
+                    if refusal:
+                        r = httpx.Response(int(refusal[:3]), content=refusal[4:].encode())
                 if 200 <= r.status_code < 300:
                     try:
                         if responses and "text/event-stream" in r.headers.get("content-type", ""):
@@ -1893,7 +2015,7 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
                     if local_hindi:
                         reply = hinglish.text(reply)
                     return {"ok": True, "status": r.status_code, "ms": ms,
-                            "reply": redact_known_secrets(reply or "", (api_key,)).strip() or "(empty)", "detail": "",
+                            "reply": redact_known_secrets(reply or "", keys).strip() or "(empty)", "detail": "",
                             "proxy": "direct (no proxy)" if direct else p["url"].split("@")[-1],
                             "direct": direct, "attempts": attempt}
                 # An HTTP answer means the tunnel worked. Whether to blame the proxy
@@ -1910,9 +2032,21 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
                     if not direct:
                         _mark_used_bad([p], p["url"], "waf")
                     continue
-                clean = redact_response_bytes(r.content, (api_key,)).decode("utf-8", "replace")
+                refused = refusal or f"{r.status_code} {r.content.decode('utf-8', 'replace')}"
+                clean = redact_response_bytes(r.content, keys).decode("utf-8", "replace")
                 detail = f"HTTP {r.status_code}: {clean[:1500]}"
                 last_status = r.status_code
+                if refusal or _should_rotate_key(tgt, refused, tried=tried_keys):
+                    api_key, key_error = _select_key(attempt_target, keys, failed=api_key, refusal=refused, tried=tried_keys)
+                    if api_key is None:
+                        if _exhausted_result(key_error):
+                            detail, last_status = key_error, 429
+                        break
+                    tried_proxies.clear()
+                    proxy_attempts = 0
+                    last_status = 0
+                    detail = ""
+                    continue
                 if r.status_code < 500:
                     break
         except Exception as e:
@@ -2137,59 +2271,122 @@ async def forward(request, path):
     # showed "Method: GET" next to an upstream complaining about POST, which is
     # what made it look inexplicable.
     #
-    # Body-less informational routes need none of the streaming machinery, so
-    # they take a direct, method-correct path: first enabled endpoint, its own
-    # key, no proxy hedging, no retry storm. If it fails we return the upstream's
-    # own answer rather than fabricating a 404 from a different provider.
+    # Body-less informational routes use the first enabled endpoint and its
+    # configured proxy chain, without streaming or hedging.
     # Toggle: fx_method_passthrough, read from the endpoint we are about to use.
     if request.method in ("GET", "HEAD") and not body:
         tgts = _targets(s)
         if tgts and _fx("fx_method_passthrough", tgts[0]):
             tgt = tgts[0]
             url = _target_url(tgt["base"], path, tgt["mode"])
-            info_keys = webshare.prefer_active_key(tgt, tgt.get("keys") or [tgt.get("key", "")])
+            info_keys = tgt.get("keys") or [tgt.get("key", "")]
             info_key, key_error = _select_key(tgt, info_keys)
             if info_key is None:
                 return _err(key_error, 429)
+            info_url = urlsplit(url)
+            if info_url.scheme == "http" and (info_key or info_url.username is not None or info_url.query):
+                return _err("Credentialed informational requests require an HTTPS upstream", 502)
             _log_secrets.update([info_key, tgt.get("webshare_api_key", "")])
             hdrs = _target_headers(request, tgt, info_key)
             t_info = time.time()
-            info_proxy = "direct"
-            candidates = []
-            try:
-                info_timeout = httpx.Timeout(connect=conn_to, read=30.0, write=30.0, pool=10.0)
-                if webshare.enabled(tgt.get("use_webshare_proxy")):
-                    candidates = await _route_candidates(tgt, set(), 1, api_key=info_key)
-                    if not candidates:
-                        raise webshare.WebshareRoutingError("No healthy Webshare route for info request")
-                    info_proxy = candidates[0]["url"]
-                    info_client = _build_client(candidates, info_timeout, verify=True)
-                else:
-                    info_client = httpx.AsyncClient(timeout=info_timeout, trust_env=False)
-                async with info_client as c:
-                    record_attempt(info_key)
-                    r = await _buffered_proxy_request(c, candidates, request.method, url,
-                                                     headers=hdrs, follow_redirects=True)
-                raw = redact_response_bytes(r.content, _log_secrets)
-                content_type = r.headers.get("content-type", "application/json")
+            info_proxy = ""
+            info_timeout = httpx.Timeout(connect=conn_to, read=30.0, write=30.0, pool=10.0)
+            info_target = dict(tgt, _secure_proxy_auth=True)
+            tried = set()
+            tried_keys = set()
+            route_state = {}
+            last_error = ""
+            last_response = None
+            attempts_for_key = 0
+            info_attempts = 0
+
+            def respond_info(response, proxy):
+                content_type = response.headers.get("content-type", "application/json")
                 if content_type.split(";", 1)[0].strip().lower() not in ("application/json", "text/plain"):
                     content_type = "text/plain"
-                _log(method=request.method, path=path, status=r.status_code, proxy=info_proxy,
-                     attempts=1, stream=0, redactions=0,
+                _log(method=request.method, path=path, status=response.status_code, proxy=proxy,
+                     attempts=info_attempts, stream=0, redactions=0,
                      ms=int((time.time() - t_info) * 1000),
                      note=f"info passthrough ({request.method}) -> {tgt['name']}",
-                     ip=client_ip, model="", endpoint=tgt["name"],
-                     final=True)
-                return Response(content=raw, status_code=r.status_code,
-                                media_type=content_type, headers={"X-Content-Type-Options": "nosniff"})
-            except Exception as e:
-                _log(method=request.method, path=path, status=502, proxy=info_proxy,
-                     attempts=1, stream=0, redactions=0,
-                     ms=int((time.time() - t_info) * 1000),
-                     note=f"info passthrough failed: {type(e).__name__}",
-                     ip=client_ip, model="", endpoint=tgt["name"],
-                     detail=str(e)[:1500], final=True)
-                return _err(f"Upstream unreachable for {request.method} {path}.", 502)
+                     ip=client_ip, model="", endpoint=tgt["name"], final=True)
+                return Response(content=redact_response_bytes(response.content, _log_secrets),
+                                status_code=response.status_code, media_type=content_type,
+                                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+            while attempts_for_key < max(1, max_retries):
+                attempts_for_key += 1
+                candidates = await _route_candidates(info_target, tried, 1, attempt_idx=attempts_for_key - 1,
+                                                     api_key=info_key, route_state=route_state)
+                if not candidates:
+                    if last_error:
+                        break
+                    if info_target.get("_blocked_proxy_auth"):
+                        return _err("Model discovery requires an HTTPS proxy for proxy authentication or another configured route", 503)
+                    return _err(info_target.get("_webshare_error") or "No configured proxy route is available", 503)
+                tried.add(candidates[0]["id"])
+                info_proxy = candidates[0]["url"] or "direct (no proxy)"
+                try:
+                    async with _build_client(candidates, info_timeout, verify=True) as c:
+                        attempt_target = _key_attempt_target(tgt)
+                        record_attempt(info_key)
+                        info_attempts += 1
+                        r = await _buffered_proxy_request(c, candidates, request.method, url,
+                                                         headers=hdrs, follow_redirects=False)
+                except (httpx.RequestError, ProxyConfigurationError) as exc:
+                    last_error = type(exc).__name__
+                    _mark_used_bad(candidates, candidates[0]["url"], last_error)
+                    continue
+                sniff = r.extensions.get("waf_body_prefix", r.content[:_WAF_SNIFF_BYTES])
+                if candidates[0]["id"] != "__direct__" and _is_waf(r.headers, sniff, status=r.status_code, tgt=tgt):
+                    last_error = "WAF challenge"
+                    _mark_used_bad(candidates, candidates[0]["url"], "waf")
+                    continue
+                if r.is_error:
+                    refusal = f"{r.status_code} {r.content.decode('utf-8', 'replace')}"
+                    proxy_rules = [rule.strip() for rule in (tgt.get("failover_trigger_keywords") or "").split(",")
+                                   if rule.strip()]
+                    endpoint_rules = [rule.strip() for rule in (tgt.get("endpoint_failover_keywords") or "").split(",")
+                                      if rule.strip()]
+                    proxy_retry = (candidates[0]["id"] != "__direct__"
+                                   and not _request_fatal(r.status_code, refusal, tgt)
+                                   and not _match_failover(endpoint_rules, r.status_code, refusal, tgt)
+                                   and _match_failover(proxy_rules, r.status_code, refusal, tgt))
+                    if (_rotate_past_proxy_rule(tgt, refusal) if proxy_retry
+                            else _should_rotate_key(tgt, refusal, tried=tried_keys)):
+                        next_key, key_error = _select_key(attempt_target, info_keys, failed=info_key,
+                                                          refusal=refusal, tried=tried_keys)
+                        if next_key is not None:
+                            if info_url.scheme == "http" and next_key:
+                                return _err("Credentialed informational requests require an HTTPS upstream", 502)
+                            info_key = next_key
+                            _log_secrets.add(info_key)
+                            hdrs = _target_headers(request, tgt, info_key)
+                            tried.clear()
+                            last_error = ""
+                            last_response = None
+                            attempts_for_key = 0
+                            continue
+                        if _exhausted_result(key_error):
+                            _log(method=request.method, path=path, status=429, proxy=info_proxy,
+                                 attempts=info_attempts, stream=0, redactions=0,
+                                 ms=int((time.time() - t_info) * 1000), note=key_error,
+                                 ip=client_ip, model="", endpoint=tgt["name"], final=True)
+                            return _err(key_error, 429)
+                    if proxy_retry:
+                        last_error = f"HTTP {r.status_code}"
+                        last_response = (r, info_proxy)
+                        continue
+                if r.has_redirect_location:
+                    return _err("Configure the final HTTPS upstream URL for model discovery", 502)
+                return respond_info(r, info_proxy)
+            if last_response:
+                return respond_info(*last_response)
+            _log(method=request.method, path=path, status=502, proxy=info_proxy,
+                 attempts=info_attempts, stream=0, redactions=0,
+                 ms=int((time.time() - t_info) * 1000),
+                 note=f"info passthrough failed: {last_error}",
+                 ip=client_ip, model="", endpoint=tgt["name"], final=True)
+            return _err(f"Upstream unreachable for {request.method} {path}.", 502)
 
     try:
         client_wants_stream = bool(json.loads(body).get("stream"))
@@ -2243,15 +2440,14 @@ async def forward(request, path):
             return _err(_msg, 503)
         targets = _elig
 
+    eligible_targets = targets
     available_targets = []
     exhausted_messages = []
     for target in targets:
-        if target.get("id") and "daily_key_reset_ist" in target:
-            keys = target.get("keys") or [target.get("key", "")]
-            _, blocked = db.endpoint_key_state(target["id"], time.time())
-            if all(webshare.key_fingerprint(key) in blocked for key in keys):
-                exhausted_messages.append(min(blocked[webshare.key_fingerprint(key)] for key in keys))
-                continue
+        reset = _target_reset_time(target)
+        if reset is not None:
+            exhausted_messages.append(reset)
+            continue
         available_targets.append(target)
     if exhausted_messages and not available_targets:
         return _err(f"All keys exhausted until {_key_time(min(exhausted_messages))}", 429, "rate_limit_error")
@@ -2304,6 +2500,7 @@ async def forward(request, path):
                     yield PING
                 try:
                     _chain = []   # one line per target: what this provider actually did
+                    last_quota_refusal = None
                     for tgt in targets:
                         ep_streaming = _fx("fx_upstream_streaming", tgt, default="1")
                         current_model_log = tgt.get("model_override") or req_model
@@ -2345,13 +2542,16 @@ async def forward(request, path):
                         # per-target summary below reads it even when the very first
                         # attempt raised before assignment.
                         detail = ""
-                        ep_keys = webshare.prefer_active_key(tgt, tgt.get("keys") or [tgt.get("key", "")])
+                        ep_keys = tgt.get("keys") or [tgt.get("key", "")]
+                        tried_keys = set()
                         active_key, key_error = _select_key(tgt, ep_keys)
                         if active_key is None:
                             detail = key_error
                             continue
                         theaders = _target_headers(request, tgt, active_key)
-                        for _ in range(max_retries * max(1, len(ep_keys))):
+                        key_attempts = 0
+                        while key_attempts < max_retries:
+                            key_attempts += 1
                             concurrency = int(db.get_setting("hedging_concurrency", "3"))
                             candidates = await _route_candidates(
                                 tgt, attempted_pids, concurrency, attempt_idx=attempts,
@@ -2365,6 +2565,7 @@ async def forward(request, path):
                             # exhaust the pool after ~4 of 10 retries.
                             p = candidates[0]
                             pids_before = len(attempted_pids)
+                            attempt_target = _key_attempt_target(tgt)
                             attempts += 1
                             attempt_key_preview = ""
                             last_proxy = p["url"]
@@ -2399,8 +2600,9 @@ async def forward(request, path):
                                                     _fx("fx_status_over_contenttype", tgt)
                                                     or "text/event-stream" not in ct):
                                                 raw = await r.aread()
-                                                err_str = str(r.status_code) + " " + raw[:300].decode('utf-8', 'replace')
-                                                body_str = raw[:400].decode('utf-8', 'replace')
+                                                body_str = raw.decode("utf-8", "replace")
+                                                refusal = f"{r.status_code} {body_str}"
+                                                err_str = refusal[:400]
                                                 proxy_kws = [k.strip() for k in tgt.get("failover_trigger_keywords", "500,501,502,503,504,524,401,403,unauthorized").split(",") if k.strip()]
                                                 ep_kws = [k.strip() for k in tgt.get("endpoint_failover_keywords", "Thinking,model_not_found,invalid_api_key,new_api_error,\u9884\u6263").split(",") if k.strip()]
 
@@ -2413,16 +2615,17 @@ async def forward(request, path):
                                                 if _request_fatal(r.status_code, body_str, tgt):
                                                     _mark_used_good(candidates, used, int((time.time() - t0) * 1000))
                                                     try: err = json.loads(raw)
-                                                    except Exception: err = {"type": "error", "error": {"message": body_str}}
+                                                    except Exception: err = {"type": "error", "error": {"message": body_str[:400]}}
                                                     return ("error", r.status_code, err, used)
 
-                                                if _match_failover(ep_kws, r.status_code, body_str, tgt):
+                                                rotate = _rotate_past_proxy_rule(tgt, refusal)
+                                                if _match_failover(ep_kws, r.status_code, body_str, tgt) or rotate:
                                                     # Endpoint's own content rejection  -  the proxy
                                                     # did its job, so it stays credited.
                                                     _mark_used_good(candidates, used, int((time.time() - t0) * 1000))
                                                     try: err = json.loads(raw)
                                                     except: err = {"type": "error", "error": {"message": err_str}}
-                                                    return ("error", r.status_code, err, used)
+                                                    return ("error", r.status_code, err, refusal if rotate else "", used)
                                                 elif _match_failover(proxy_kws, r.status_code, body_str, tgt):
                                                     _mark_used_bad(candidates, used, f"{r.status_code} proxy switch")
                                                     return ("retry", f"{r.status_code} proxy switch: {_clip(body_str)}", used)
@@ -2446,8 +2649,11 @@ async def forward(request, path):
                                                     obj = json.loads(raw)
                                                 except Exception as exc:
                                                     return ("retry", f"json parse error: {str(exc)[:100]}", used)
+                                                if isinstance(obj, dict) and (refusal := _key_error_object(tgt, obj)):
+                                                    return ("error", int(refusal[:3]), obj, refusal, used)
                                                 saw_stop = True
-                                                seen = raw[:400]
+                                                seen = raw[:_MAX_SSE_FRAME_BYTES]
+                                                buf = b""
                                                 _n_bytes = len(raw)
                                                 _n_frames = 1
                                                 _last_ev = None
@@ -2458,9 +2664,9 @@ async def forward(request, path):
                                                              else AnthropicAssembler()))
                                                 saw_stop = False
                                                 buf = b""
-                                                seen = b""   # first bytes, for diagnosing a non-SSE body
-                                                # EVIDENCE FOR AN INCOMPLETE STREAM (operator, 2026-09-05).
-                                                # Every "incomplete via <proxy>" row operator ever saw had an
+                                                seen = bytearray()
+                                                # EVIDENCE FOR AN INCOMPLETE STREAM (the operator, 2026-09-05).
+                                                # Every "incomplete via <proxy>" row the operator ever saw had an
                                                 # EMPTY detail column (measured: 36/36 on 2026-09-04), so
                                                 # the one question that matters  -  did the upstream stop
                                                 # talking, or did it say something we threw away?  -  was
@@ -2471,23 +2677,33 @@ async def forward(request, path):
                                                 _last_ev = None
                                                 _tail = b""
                                                 async for chunk in r.aiter_bytes():
-                                                    if len(seen) < 400:
-                                                        seen += chunk[:400]
+                                                    if _n_frames == 0:
+                                                        seen.extend(chunk[:_MAX_SSE_FRAME_BYTES - len(seen)])
                                                     _n_bytes += len(chunk)
                                                     _tail = (_tail + chunk)[-400:]
                                                     buf += chunk
-                                                    frames, buf = translate.iter_sse_frames(buf)
+                                                    try:
+                                                        frames, buf = translate.iter_sse_frames(
+                                                            buf, max_frame_bytes=_MAX_SSE_FRAME_BYTES)
+                                                    except ValueError:
+                                                        _mark_used_bad(candidates, used, "oversized SSE frame")
+                                                        return ("retry", "oversized SSE frame", used)
                                                     for ev, data in frames:
                                                         _n_frames += 1
                                                         if ev:
                                                             _last_ev = ev
+                                                        if refusal := _key_stream_refusal(tgt, ev, data):
+                                                            return ("error", int(refusal[:3]), json.loads(data), refusal, used)
                                                         asm.feed(ev, data)
                                                         if _stream_ended(_up_kind, ev, data):
                                                             saw_stop = True
-                                                    if buf.strip():
-                                                        ev, data = _parse_block(buf); asm.feed(ev, data)
-                                                        if _stream_ended(_up_kind, ev, data):
-                                                            saw_stop = True
+                                                if buf.strip():
+                                                    ev, data = _parse_block(buf)
+                                                    if refusal := _key_stream_refusal(tgt, ev, data):
+                                                        return ("error", int(refusal[:3]), json.loads(data), refusal, used)
+                                                    asm.feed(ev, data)
+                                                    if _stream_ended(_up_kind, ev, data):
+                                                        saw_stop = True
                                                 obj = asm.result()
                                             # Back into the CLIENT's dialect before any
                                             # completeness check: every guard below is
@@ -2538,11 +2754,11 @@ async def forward(request, path):
                                                 # "incomplete via <proxy>", which blamed the
                                                 # exit IP for the upstream's own answer and is
                                                 # why no log row ever explained the switch.
-                                                _mark_used_bad(candidates, used, "truncated")
                                                 if not obj or not obj.get("content"):
                                                     _peek = seen.decode("utf-8", "replace").strip()
                                                     if _peek.startswith("{"):
                                                         return ("error_body", r.status_code, _peek, used)
+                                                _mark_used_bad(candidates, used, "truncated")
                                                 # Carry the stream's own vital signs back to the
                                                 # caller so the log row can say WHY it was
                                                 # incomplete. Without this the note is
@@ -2619,12 +2835,32 @@ async def forward(request, path):
                                 # Treat it exactly like a 4xx from this provider:
                                 # classify it, log the real text, then fail over to the
                                 # next target instead of retrying proxies for it.
-                                _, _st, _txt, _u = res
+                                _, _, _txt, _u = res
                                 try:
                                     err = json.loads(_txt)
-                                except Exception:
+                                except ValueError:
                                     err = {"type": "error", "error": {"message": _txt[:400]}}
+                                    refusal = ""
+                                else:
+                                    refusal = _key_error_object(tgt, err) if isinstance(err, dict) else ""
                                 _fatal = _request_fatal(400, _txt, tgt)
+                                if refusal:
+                                    active_key, detail = _select_key(
+                                        attempt_target, ep_keys, failed=active_key, refusal=refusal, tried=tried_keys)
+                                    if active_key is None:
+                                        rejected = (int(refusal[:3]), err, tgt["name"], used_url, attempt_key_preview)
+                                        if _exhausted_result(detail):
+                                            last_quota_refusal = rejected
+                                        else:
+                                            last_err = rejected
+                                        upstream_rejected = True
+                                        break
+                                    theaders = _target_headers(request, tgt, active_key)
+                                    attempted_pids.clear()
+                                    _stream_faults.clear()
+                                    key_attempts = 0
+                                    consecutive_5xx = 0
+                                    continue
                                 _log(method=request.method, path=path, status=400,
                                      proxy=used_url, attempts=attempts, stream=1,
                                      redactions=redactions,
@@ -2639,8 +2875,10 @@ async def forward(request, path):
                                 upstream_rejected = True
                                 break
                             if res[0] == "error":
-                                _, status, err, _u = res
+                                _, status, err, *verdict, _u = res
                                 err_full = json.dumps(err, ensure_ascii=False)
+                                classified = verdict[0] if verdict else None
+                                refusal = classified or f"{status} {err_full}"
                                 # SIZE REFUSAL: this provider's verdict on these bytes is
                                 # final, so stop spending its proxies/keys. A different
                                 # provider may still accept the same payload (tokenizers
@@ -2662,10 +2900,17 @@ async def forward(request, path):
                                 # Per-key refusal (quota/credit): retry the identical
                                 # request on this provider's next key. Nothing has been
                                 # sent to the client yet, so the retry is invisible.
-                                if _should_rotate_key(tgt, f"{status} {err_full}"):
-                                    active_key, key_error = _select_key(tgt, ep_keys, failed=active_key, refusal=err_full)
+                                if classified or (classified is None and _should_rotate_key(tgt, refusal, tried=tried_keys)):
+                                    active_key, key_error = _select_key(
+                                        attempt_target, ep_keys, failed=active_key, refusal=refusal, tried=tried_keys)
                                     if active_key is None:
                                         detail = key_error
+                                        rejected = (status, err, tgt["name"], used_url, attempt_key_preview)
+                                        if _exhausted_result(detail):
+                                            last_quota_refusal = rejected
+                                        else:
+                                            last_err = rejected
+                                        upstream_rejected = True
                                         break
                                     theaders = _target_headers(request, tgt, active_key)
                                     _log(method=request.method, path=path, status=status, proxy=used_url,
@@ -2674,6 +2919,8 @@ async def forward(request, path):
                                          note="Upstream key refused, trying next available key",
                                          ip=client_ip, model=current_model_log, endpoint=tgt["name"])
                                     attempted_pids = set()
+                                    _stream_faults.clear()
+                                    key_attempts = 0
                                     consecutive_5xx = 0
                                     continue
                                 _log(method=request.method, path=path, status=status, proxy=used_url,
@@ -2754,6 +3001,7 @@ async def forward(request, path):
                                              endpoint=tgt["name"],
                                              detail=json.dumps(sorted(_stream_faults[_fc]))[:1500])
                                         _EP_COOLDOWN[tgt["id"]] = time.time() + _ep_cooldown_sec()
+                                        _EP_KEY_COOLDOWN.discard(tgt["id"])
                                         last_err = (503, {"error": {"type": "api_error", "message": _msg}}, tgt["name"], used_url, attempt_key_preview)
                                         _tgt_verdict = f"'{_fc}' on {_ips} exit IPs (upstream fault)"
                                         upstream_rejected = True
@@ -2783,7 +3031,17 @@ async def forward(request, path):
                                             f"{_clip(detail or 'no detail', 70)}")
                         _chain.append(f"{tgt['name']}={_tgt_verdict}")
                     # all targets exhausted
-                    if last_err and not _exhausted_result(detail):
+                    if exhaustion := _fleet_key_exhaustion(eligible_targets):
+                        detail = exhaustion
+                        _log(method=request.method, path=path, status=429, proxy=last_proxy,
+                             attempts=attempts, stream=1, redactions=redactions,
+                             ms=int((time.time() - t0) * 1000), note=detail,
+                             ip=client_ip, model=req_model, endpoint="", final=True)
+                        logged = True
+                        yield _sse("error", {"type": "error", "error": {"type": "rate_limit_error", "message": detail}})
+                        return
+                    last_err = last_err or last_quota_refusal
+                    if last_err:
                         status, err, tname, purl, rejected_key_preview = last_err
                         # The client-visible row now carries the WHOLE chain, not just
                         # the last provider's verdict. Kept in `detail` (never in the
@@ -2883,13 +3141,16 @@ async def forward(request, path):
                 attempted_pids = set()
                 failed_stream_exits = set()
                 consecutive_5xx = 0
-                ep_keys = webshare.prefer_active_key(tgt, tgt.get("keys") or [tgt.get("key", "")])
+                ep_keys = tgt.get("keys") or [tgt.get("key", "")]
+                tried_keys = set()
                 active_key, key_error = _select_key(tgt, ep_keys)
                 if active_key is None:
                     detail = key_error
                     continue
                 theaders = _target_headers(request, tgt, active_key)
-                for _ in range(max_retries * max(1, len(ep_keys))):
+                key_attempts = 0
+                while key_attempts < max_retries:
+                    key_attempts += 1
                     concurrency = int(db.get_setting("hedging_concurrency", "3"))
                     candidates = await _route_candidates(
                         tgt, attempted_pids, concurrency, attempt_idx=attempts,
@@ -2906,6 +3167,8 @@ async def forward(request, path):
                     client = None
                     r = None
                     transport_error = None
+                    attempt_target = _key_attempt_target(tgt)
+                    monitor = None
                     try:
                         client = _build_client(candidates, timeout, hedge_id)
                         req = client.build_request("POST", url, headers=theaders, content=up_body)
@@ -2915,16 +3178,18 @@ async def forward(request, path):
                         _ensure_progress(candidates, attempted_pids, pids_before)
                         if _is_waf(r.headers, status=r.status_code, tgt=tgt) or r.status_code >= 500:
                             try:
-                                body_peek = sanitize_log_text(
-                                    (await r.aread()).decode("utf-8", "replace"), _log_secrets)[:2500]
+                                refusal_body = (await r.aread()).decode("utf-8", "replace")
                             except Exception:
-                                body_peek = "Upstream error body could not be read"
+                                refusal_body = "Upstream error body could not be read"
+                            body_peek = sanitize_log_text(refusal_body, _log_secrets)[:2500]
+                            refusal = f"{r.status_code} {refusal_body}"
                             _record_response(tgt, attempts, r.status_code, body_peek)
                             await r.aclose(); await client.aclose()
                             if (r.status_code >= 500 and not _is_waf(r.headers, status=r.status_code, tgt=tgt)
-                                    and _should_rotate_key(tgt, f"{r.status_code} {body_peek}")):
+                                    and _should_rotate_key(tgt, refusal)):
                                 _mark_used_good(candidates, used_url)
-                                active_key, key_error = _select_key(tgt, ep_keys, failed=active_key, refusal=body_peek)
+                                active_key, key_error = _select_key(
+                                    attempt_target, ep_keys, failed=active_key, refusal=refusal, tried=tried_keys)
                                 if active_key is None:
                                     detail = key_error
                                     break
@@ -2935,6 +3200,8 @@ async def forward(request, path):
                                      note="Upstream key refused, trying next available key",
                                      ip=client_ip, model=current_model_log, endpoint=tgt["name"])
                                 attempted_pids = set()
+                                failed_stream_exits.clear()
+                                key_attempts = 0
                                 consecutive_5xx = 0
                                 continue
                             _mark_used_bad(candidates, used_url, "waf/5xx")
@@ -2959,10 +3226,11 @@ async def forward(request, path):
                             # classifier has something to match  -  the relay path used to
                             # discard it entirely and only kept the status code.
                             try:
-                                body_peek = sanitize_log_text(
-                                    (await r.aread()).decode("utf-8", "replace"), _log_secrets)[:2500]
+                                refusal_body = (await r.aread()).decode("utf-8", "replace")
                             except Exception:
-                                body_peek = ""
+                                refusal_body = ""
+                            body_peek = sanitize_log_text(refusal_body, _log_secrets)[:2500]
+                            refusal = f"{r.status_code} {refusal_body}"
                             _record_response(tgt, attempts, r.status_code, body_peek)
                             await r.aclose(); await client.aclose()
                             _mark_used_good(candidates, used_url, int((time.time() - t0) * 1000))
@@ -2981,8 +3249,9 @@ async def forward(request, path):
                                      endpoint=tgt["name"], detail=body_peek[:1500])
                                 detail = f"{tgt['name']} {r.status_code} size refusal"
                                 break
-                            if _should_rotate_key(tgt, f"{r.status_code} {body_peek}"):
-                                active_key, key_error = _select_key(tgt, ep_keys, failed=active_key, refusal=body_peek)
+                            if _should_rotate_key(tgt, refusal, tried=tried_keys):
+                                active_key, key_error = _select_key(
+                                    attempt_target, ep_keys, failed=active_key, refusal=refusal, tried=tried_keys)
                                 if active_key is None:
                                     detail = key_error
                                     break
@@ -2993,11 +3262,14 @@ async def forward(request, path):
                                      note="Upstream key refused, trying next available key",
                                      ip=client_ip, model=current_model_log, endpoint=tgt["name"])
                                 attempted_pids = set()
+                                failed_stream_exits.clear()
+                                key_attempts = 0
                                 consecutive_5xx = 0
                                 continue
                             detail = f"{tgt['name']} {r.status_code}"
                             break
-                        monitor = SSEMonitor(_up_kind, _log_secrets)
+                        monitor = SSEMonitor(_up_kind, _log_secrets,
+                                             key_refusal=lambda obj, event: _key_error_object(tgt, obj, event))
                         if "text/event-stream" not in r.headers.get("content-type", "").lower():
                             raw = await r.aread()
                             try:
@@ -3070,9 +3342,9 @@ async def forward(request, path):
                              ip=client_ip, model=current_model_log, endpoint=tgt["name"],
                              detail=exc.snippet)
                         failure_text = "502 " + detail + " " + exc.snippet
-                        _note_endpoint_reject(tgt, failure_text)
-                        if _should_rotate_key(tgt, failure_text):
-                            active_key, key_error = _select_key(tgt, ep_keys, failed=active_key, refusal=detail)
+                        if monitor is not None and monitor.key_refused:
+                            active_key, key_error = _select_key(
+                                attempt_target, ep_keys, failed=active_key, refusal=monitor.key_refused, tried=tried_keys)
                             if active_key is None:
                                 detail = key_error
                                 break
@@ -3083,8 +3355,11 @@ async def forward(request, path):
                                  note="Upstream key refused, trying next available key",
                                  ip=client_ip, model=current_model_log, endpoint=tgt["name"])
                             attempted_pids = set()
+                            failed_stream_exits.clear()
+                            key_attempts = 0
                             consecutive_5xx = 0
                             continue
+                        _note_endpoint_reject(tgt, failure_text)
                         if detail.startswith(("in-stream error", "empty-stream")):
                             break
                         _mark_used_bad(candidates, used_url, detail)
@@ -3139,12 +3414,14 @@ async def forward(request, path):
                                 await client.aclose()
                             except Exception:
                                 pass
-            _log(method=request.method, path=path, status=503, proxy="", attempts=attempts,
+            exhaustion = _fleet_key_exhaustion(eligible_targets)
+            _log(method=request.method, path=path, status=429 if exhaustion else 503, proxy="", attempts=attempts,
                  stream=1, redactions=redactions, ms=int((time.time() - t0) * 1000),
                  note=f"all targets failed: {detail}", ip=client_ip,
                  model=current_model_log, endpoint="", detail=str(detail)[:1500], final=True,
                  api_key_preview=last_used_key_preview)
-            yield error_sse(kind, "All upstream attempts failed. " + sanitize_log_text(detail, _log_secrets))
+            yield error_sse(kind, exhaustion or "All upstream attempts failed. " + sanitize_log_text(detail, _log_secrets),
+                            error_code="rate_limit_error" if exhaustion else None)
 
         async def _relay_with_logging():
             try:
@@ -3166,6 +3443,7 @@ async def forward(request, path):
         attempts = 0
         detail = ""
         last = None  # (status, content type, payload, target name, exit, key preview)
+        last_quota_refusal = None
         current_model_log = req_model
         for tgt in targets:
             current_model_log = tgt.get("model_override") or req_model
@@ -3201,13 +3479,16 @@ async def forward(request, path):
             consecutive_5xx = 0
             # Keys for this provider, primary first. A quota refusal rotates to the next one
             # (same URL, same proxy chain) instead of giving up on the provider.
-            ep_keys = webshare.prefer_active_key(tgt, tgt.get("keys") or [tgt.get("key", "")])
+            ep_keys = tgt.get("keys") or [tgt.get("key", "")]
+            tried_keys = set()
             active_key, key_error = _select_key(tgt, ep_keys)
             if active_key is None:
                 detail = key_error
                 continue
             theaders = _target_headers(request, tgt, active_key)
-            for _ in range(max_retries * max(1, len(ep_keys))):
+            key_attempts = 0
+            while key_attempts < max_retries:
+                key_attempts += 1
                 concurrency = int(db.get_setting("hedging_concurrency", "3"))
                 candidates = await _route_candidates(
                     tgt, attempted_pids, concurrency, attempt_idx=attempts,
@@ -3219,6 +3500,7 @@ async def forward(request, path):
                 pids_before = len(attempted_pids)
                 attempts += 1
                 attempt_key_preview = ""
+                attempt_target = _key_attempt_target(tgt)
                 res = await _consume_assemble(candidates, url, theaders, up_body, timeout,
                                               tgt_kind, attempted_pids, tgt,
                                               on_attempt=lambda: record_attempt(active_key))
@@ -3228,7 +3510,7 @@ async def forward(request, path):
                 # exit IP for every hedged attempt.
                 used_url = res[-1] or p["url"]
                 if res[0] == "respond":
-                    _, status, ct, payload, _u = res
+                    _, status, ct, payload, *verdict, _u = res
                     if 200 <= status < 300:
                         # Back into the client's dialect. Only a successful, assembled
                         # JSON body is translated  -  an upstream ERROR body is the
@@ -3276,10 +3558,21 @@ async def forward(request, path):
                         last = (status, ct, payload, tgt["name"], used_url, attempt_key_preview)
                         upstream_rejected = True
                         break
-                    if _should_rotate_key(tgt, f"{status} {err_full}"):
-                        active_key, key_error = _select_key(tgt, ep_keys, failed=active_key, refusal=err_full)
+                    refusal = verdict[0] if verdict else f"{status} {err_full}"
+                    if (refusal if verdict else _should_rotate_key(tgt, refusal, tried=tried_keys)):
+                        active_key, key_error = _select_key(
+                            attempt_target, ep_keys, failed=active_key, refusal=refusal, tried=tried_keys)
                         if active_key is None:
                             detail = key_error
+                            if ct.split(";", 1)[0].strip().lower() not in ("application/json", "text/plain"):
+                                ct = "application/json"
+                                payload = b'{"error":{"type":"api_error","message":"Upstream rejected the request."}}'
+                            rejected = (status, ct, payload, tgt["name"], used_url, attempt_key_preview)
+                            if _exhausted_result(detail):
+                                last_quota_refusal = rejected
+                            else:
+                                last = rejected
+                            upstream_rejected = True
                             break
                         theaders = _target_headers(request, tgt, active_key)
                         _log(method=request.method, path=path, status=status, proxy=used_url,
@@ -3289,6 +3582,7 @@ async def forward(request, path):
                              ip=client_ip, model=current_model_log, endpoint=tgt["name"])
                         # A fresh key deserves a fresh proxy budget; the exit IP was fine.
                         attempted_pids = set()
+                        key_attempts = 0
                         consecutive_5xx = 0
                         continue
                     _log(method=request.method, path=path, status=status, proxy=used_url,
@@ -3330,7 +3624,9 @@ async def forward(request, path):
             if not upstream_rejected:
                 detail = detail or f"all proxies failed for {tgt['name']}"
         # all targets exhausted
-        if last and not _exhausted_result(detail):
+        exhaustion = _fleet_key_exhaustion(eligible_targets)
+        last = last or last_quota_refusal
+        if last and not exhaustion:
             status, ct, payload, tname, purl, rejected_key_preview = last
             _log(method=request.method, path=path, status=status, proxy=purl,
                        attempts=attempts, stream=0, redactions=redactions,
@@ -3340,13 +3636,13 @@ async def forward(request, path):
                        api_key_preview=rejected_key_preview)
             clean = redact_response_bytes(payload, _log_secrets)
             return Response(content=clean, status_code=status, media_type=ct)
-        _log(method=request.method, path=path, status=503, proxy="", attempts=attempts,
+        _log(method=request.method, path=path, status=429 if exhaustion else 503, proxy="", attempts=attempts,
                    stream=0, redactions=redactions, ms=int((time.time() - t0) * 1000),
                    note=f"all targets failed: {detail}",
                    ip=client_ip, model=current_model_log, endpoint="", detail=str(detail)[:1500], final=True,
                    api_key_preview=last_used_key_preview)
-        if _exhausted_result(detail):
-            return _err(detail, 429)
+        if exhaustion:
+            return _err(exhaustion, 429, "rate_limit_error")
         return _err(f"All proxies failed. {sanitize_log_text(detail, _log_secrets)}", 503)
 
     return await _execute_non_stream()

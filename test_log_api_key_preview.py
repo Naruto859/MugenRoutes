@@ -104,7 +104,7 @@ def test_monitor_rejects_long_unterminated_frame():
 def test_proxy_fallback_requires_a_pool(monkeypatch):
     monkeypatch.setattr(forwarder.proxy_pool, "ordered_for_request", lambda _: [])
     assert forwarder._resolve_candidates({"proxy_fallback": 1}, set(), 1) == []
-    assert forwarder._resolve_candidates({"proxy_fallback": 0}, set(), 1)[0]["id"] == "__direct__"
+    assert forwarder._resolve_candidates({"proxy_fallback": 0}, set(), 1) == []
 
 
 def test_transient_key_rotation_does_not_persist_exhaustion(database):
@@ -141,7 +141,7 @@ def test_endpoint_chat_preserves_unicode(database, monkeypatch):
 
 def test_nonstream_preserves_delayed_error_status(database, monkeypatch):
     _, eid = db.add_endpoint("https://upstream.invalid", api_mode="openai_responses")
-    db.update_endpoint(eid, proxy_fallback=0)
+    db.update_endpoint(eid, proxy_fallback=0, proxy_priority='["direct"]')
     db.update_settings({"keepalive_ping_interval": 0.001})
 
     async def upstream(request):
@@ -169,14 +169,15 @@ def test_rotation_attributes_each_attempt(database, monkeypatch, mode, route, st
     first = "sk-" + "FirSt1-opaque-fixture"
     second = "SecOnd-unit-fixture"
     _, eid = db.add_endpoint("https://upstream.invalid/v1", api_mode=mode, api_key=first)
-    db.update_endpoint(eid, extra_keys=json.dumps([second]), fx_upstream_streaming=0, proxy_fallback=0)
+    db.update_endpoint(eid, extra_keys=json.dumps([second]), fx_upstream_streaming=0,
+                       proxy_fallback=0, proxy_priority='["direct"]')
     seen = []
 
     def handler(request):
         auth = request.headers.get("x-api-key") or request.headers["authorization"].removeprefix("Bearer ")
         seen.append(mask_api_key_prefix(auth))
         if len(seen) == 1:
-            return httpx.Response(refusal_status, json={"error": {"message": f"quota for {first}"}},
+            return httpx.Response(refusal_status, json={"error": {"message": f"quota exhausted for {first}"}},
                                   headers={"content-type": "text/event-stream"})
         if mode == "anthropic_messages":
             return httpx.Response(200, json={"id": "msg_unit", "type": "message", "role": "assistant",
@@ -214,7 +215,7 @@ def test_rotation_attributes_each_attempt(database, monkeypatch, mode, route, st
 def test_count_uses_preview_only_for_upstream_result(database, monkeypatch, upstream_status, expected):
     _, eid = db.add_endpoint("https://upstream.invalid", api_mode="openai_responses",
                              api_key="sk-" + "Count1-opaque-fixture")
-    db.update_endpoint(eid, proxy_fallback=0)
+    db.update_endpoint(eid, proxy_fallback=0, proxy_priority='["direct"]')
     monkeypatch.setattr(forwarder, "_build_client", lambda *args: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(upstream_status, json={"input_tokens": 5}))))
 

@@ -895,7 +895,7 @@ class OaiToAnthropicStream:
         return out
 
 
-def iter_sse_frames(buf: bytes) -> Tuple[List[Tuple[Optional[str], str]], bytes]:
+def iter_sse_frames(buf: bytes, *, max_frame_bytes=None) -> Tuple[List[Tuple[Optional[str], str]], bytes]:
     """Split a byte buffer into complete SSE frames.
 
     Returns ``(frames, remainder)`` where each frame is ``(event, data)``.
@@ -905,6 +905,13 @@ def iter_sse_frames(buf: bytes) -> Tuple[List[Tuple[Optional[str], str]], bytes]
     buf = buf.replace(b"\r\n", b"\n")
     while True:
         i = buf.find(b"\n\n")
+        if i < 0:
+            # The next chunk can finish a delimiter that starts at this boundary.
+            frame_size = len(buf.removesuffix(b"\r").removesuffix(b"\n"))
+        else:
+            frame_size = i
+        if max_frame_bytes is not None and frame_size > max_frame_bytes:
+            raise ValueError("Oversized SSE frame")
         if i < 0:
             return frames, buf
         raw, buf = buf[:i], buf[i + 2:]

@@ -359,11 +359,13 @@ label.fl{font-size:11.5px;font-weight:600;color:var(--ink-soft);display:block;ma
 .fsect{margin-top:20px;padding-top:15px;border-top:1px solid var(--line)}
 .fsect-hd{font-size:13.5px;font-weight:720;color:var(--ink);margin-bottom:3px}
 .fsect-sub{font-size:11px;color:var(--ink-faint);line-height:1.55;margin-bottom:10px}
-/* One row per extra API key. Reveal button sits inside the field, delete outside it. */
-.kyrow{display:flex;gap:7px;align-items:center;margin-bottom:7px}
-.kyrow .revealrow{flex:1 1 auto;min-width:0}
-.kyrow .kydel{flex:0 0 30px;width:30px;height:30px;background:#fee2e2;color:#dc2626;border:none;border-radius:8px;font-size:15px;cursor:pointer;display:grid;place-items:center;padding:0;line-height:1}
-.kyrow .kydel:hover{background:#fecaca}
+.kyrow{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;margin-bottom:12px}
+.kyActions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.kyActions .chipbtn{margin-left:0;min-height:28px}
+.kyStatus{padding:3px 8px;border-radius:12px;font-size:11px;background:var(--g-50);color:var(--g-700)}
+.kyStatus:empty{display:none}
+.kyActions .kydel{color:#b91c1c;background:#fee2e2;border-color:#fecaca;font-size:15px;line-height:1}
+.kyActions .kydel:hover{background:#fecaca}
 .kyempty{font-size:11px;color:var(--ink-faint);font-style:italic;margin-bottom:8px}
 /* Rotation triggers stay hidden until at least one spare key exists  -  the control is
    meaningless with a single key, and an unexplained empty box invites wrong guesses. */
@@ -1535,7 +1537,7 @@ function renderEndpoints(){
     try{await api('/admin/endpoint/delete',{id:+b.dataset.epdel});toast('Endpoint removed','ok');await refresh();await loadRouting();}
     catch(err){toast('Delete failed: '+(err.message||'error'),'bad');}
   });
-  $$('#epList [data-epset]').forEach(b=>b.onclick=()=>{const e=eps.find(x=>x.id==b.dataset.epset);openEndpointSettings(e);});
+  $$('#epList [data-epset]').forEach(b=>b.onclick=()=>openEndpointSettings(ST.endpoints.find(x=>x.id==b.dataset.epset)));
   // Test/chat must use the model this endpoint actually routes with, otherwise a
   // pass/fail says nothing about the endpoint.
   const epModel=e=>e.model_override||ST.settings.global_model_override||ST.settings.model_note||'claude-sonnet-4-6';
@@ -1702,6 +1704,12 @@ $('#roReset')&&($('#roReset').onclick=()=>{
   if(RO.data)RO.draft=RO.data.order.map(o=>o.id);
   renderRouting();
 });
+function rememberEndpoint(endpoint){
+  const index = ST.endpoints.findIndex(row => row.id === endpoint.id);
+  if (index >= 0 && (ST.endpoints[index].key_revision ?? 0) <= endpoint.key_revision) {
+    ST.endpoints[index] = endpoint;
+  }
+}
 function openEndpointSettings(e){
   if(!e)return;
   $('#epSetTitle').textContent='Endpoint settings';
@@ -1712,8 +1720,10 @@ function openEndpointSettings(e){
   const stripResponsesIds = Number(e.strip_cross_resource_responses_ids ?? 1) === 1;
   let customProxies = [];
   try { customProxies = JSON.parse(e.custom_proxies || '[]'); } catch(err){}
+  if (!Array.isArray(customProxies)) customProxies = [];
   let proxyPriority = [];
   try { proxyPriority = JSON.parse(e.proxy_priority || '[]'); } catch(err){}
+  if (!Array.isArray(proxyPriority)) proxyPriority = [];
   if(!proxyPriority.length) {
     if(webshareOn) proxyPriority.push('webshare');
     if(scrapeToken) proxyPriority.push("scrape.do");
@@ -1724,7 +1734,11 @@ function openEndpointSettings(e){
   $('#epSetBody').innerHTML=`
 <label class="fl">Name</label><input id="esName" value="${esc(e.name||'')}">
 <label class="fl">Base URL</label><input id="esUrl" value="${esc(e.url||'')}">
-<label class="fl">API key</label><div class="revealrow"><input id="esKey" type="password" value="${esc(e.api_key||'')}" autocomplete="off" spellcheck="false"><button class="eyebtn" id="esKeyEye" type="button" title="Show key" aria-label="Show key" aria-pressed="false">${EYE_SVG}</button></div>
+<label class="fl" for="esKey">API key</label>
+<div class="kyrow">
+  <div class="revealrow"><input id="esKey" type="password" value="${esc(e.api_key||'')}" autocomplete="off" spellcheck="false"><button class="eyebtn" id="esKeyEye" type="button" title="Show key" aria-label="Show key" aria-pressed="false">${EYE_SVG}</button></div>
+  <div class="kyActions"><span id="esPrimaryKeyStatus" class="kyStatus"></span><button class="chipbtn" id="esResetPrimaryKey" type="button" aria-label="Reset primary API key">Reset</button></div>
+</div>
 <label class="fl">Model ID override</label><input id="esMod" type="text" value="${esc(e.model_override||'')}" placeholder="e.g. claude-3-opus-123">
 
 <div class="fsect">
@@ -1732,22 +1746,21 @@ function openEndpointSettings(e){
   <div class="fsect-sub">Providers usually meter quota per key. Add the spare keys for this
     same provider here \u2014 when one is refused, the gateway retries the identical request
     on the next key before it gives up on the provider.</div>
-  <div id="esPrimaryKeyStatus" class="fhint"></div>
   <div id="extraKeyList"></div>
   <button class="btn ghost" id="btnAddKey" type="button">+ Add API key</button>
 
   <div class="krules" id="krulesWrap">
     <label class="fl" style="margin-top:12px">Key rotation triggers <span class="opt">optional</span></label>
-    <input id="esKeyKw" type="text" value="${esc(e.key_failover_keywords||'')}" placeholder="Empty \u2014 rotate on any refusal">
-    <div class="fhint"><b>Leave empty</b> and any refusal moves to the next key \u2014 the usual
-      choice. Fill it in to restrict rotation to these phrases only; anything else goes
-      straight to the failover rules below. Comma-separated, matched anywhere in the
-      upstream's reply.
+    <input id="esKeyKw" type="text" value="${esc(e.key_failover_keywords||'')}" placeholder="Quota or client errors by default">
+    <div class="fhint">By default, quota errors and eligible 4xx refusals try the next key.
+      Proxy, endpoint and request-size rules still apply. Enter comma-separated phrases or HTTP
+      status codes to choose which refusals put a key in cooldown.
+      Remove <code>invalid_api_key</code> from endpoint-switch rules below to try spare keys on that error.
       <button type="button" class="chipbtn" id="esKeyKwFill">Use quota-only phrases</button></div>
   </div>
   <label class="fl" for="esDailyKeyReset">Daily Key Reset Time (IST)</label>
   <div class="revealrow"><input id="esDailyKeyReset" type="time" value="${esc(e.daily_key_reset_ist||'00:00')}">
-    <button class="chipbtn" type="button" id="esResetKeys">Reset now</button></div>
+    <button class="chipbtn" type="button" id="esResetKeys">Reset all keys</button></div>
 </div>
 
 <div class="fsect">
@@ -1830,7 +1843,7 @@ function openEndpointSettings(e){
   <div id="webshareAutoRow" style="display:flex;align-items:center;justify-content:space-between;background:#f9fafb;padding:10px;border-radius:8px;border:1px solid var(--line);margin-top:8px;opacity:${webshareOn?'1':'0.55'}">
     <div>
       <div style="font-weight:600;font-size:13px" id="webshareAutoLabel">Auto-switch Webshare proxy on API key switch</div>
-      <div style="font-size:11px;color:var(--ink-faint)">Give each key a distinct healthy exit IP when quota or failover switches keys.</div>
+      <div style="font-size:11px;color:var(--ink-faint)">Prefer a distinct healthy exit IP for each key. Reuse a healthy exit when all are assigned.</div>
     </div>
     <button type="button" class="tg ${webshareAutoSwitch?'on':''}" id="tgWebshareAuto" role="switch" aria-labelledby="webshareAutoLabel" aria-checked="${webshareAutoSwitch}" ${webshareOn?'':'disabled'}></button>
   </div>
@@ -1839,12 +1852,13 @@ function openEndpointSettings(e){
     <div class="revealrow"><input id="esWebshareApiKey" type="password" value="${esc(e.webshare_api_key||'')}" autocomplete="off" spellcheck="false" placeholder="Import your Webshare proxy inventory">
       <button class="eyebtn" id="esWebshareApiKeyEye" type="button" title="Show key" aria-label="Show key" aria-pressed="false">${EYE_SVG}</button></div>
     <div class="fhint">You can also use verified proxies labeled Webshare in the proxy pool. No Webshare API calls are made while the toggle is off.</div>
+    <div class="fhint">For model discovery, add an HTTPS custom proxy to Priority Order or add Direct if server-IP access is intended.</div>
   </div>
   <div style="margin-top:16px;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
       <span style="font-weight:600;font-size:13px">Custom Premium Proxies</span>
       <div style="display:flex;gap:6px;">
-        <button class="btn ghost" id="btnAddDirect" style="padding:4px 8px;font-size:11px;border-radius:6px;min-height:unset;min-width:unset">+ Add Direct</button>
+        <button class="btn ghost" id="btnAddDirect" type="button" style="padding:4px 8px;font-size:11px;border-radius:6px;min-height:unset;min-width:unset">+ Add Direct</button>
         <button class="btn ghost" id="btnAddProxy" style="padding:4px 8px;font-size:11px;border-radius:6px;min-height:unset;min-width:unset">+ Add Proxy</button>
       </div>
     </div>
@@ -1854,6 +1868,7 @@ function openEndpointSettings(e){
   <div style="margin-top:20px;">
     <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Priority Order</div>
     <div id="priorityList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    <div class="fhint">For endpoints that previously used the server IP with an empty proxy list, add Direct and save to keep that route.</div>
   </div>
 
   <div style="display:flex;align-items:center;justify-content:space-between;margin-top:20px;padding-top:12px;border-top:1px dashed var(--line);">
@@ -1874,45 +1889,94 @@ function openEndpointSettings(e){
   let _uidSeq = 0;
 
   // ---- extra API keys for this same provider ----
-  // Each row keeps a stable uid so deleting one cannot renumber the others (the same
-  // trap the custom-proxy list fell into before).
   let extraKeys;
   try { extraKeys = JSON.parse(e.extra_keys || '[]'); } catch (err) { extraKeys = []; }
   if (!Array.isArray(extraKeys)) extraKeys = [];
-  let keyRows = extraKeys.map((v,i) => ({uid: 'k' + (_uidSeq++), val: String(v || ''), savedIndex:i}));
+  let keyRows = extraKeys.map((v,i) => ({val: String(v || ''), savedIndex:i}));
+  const keyList = $('#extraKeyList');
+  const primaryKey = $('#esKey');
+  const primaryStatus = $('#esPrimaryKeyStatus');
+  const keyControls = '#esKey, #esKeyEye, #esResetPrimaryKey, #esResetKeys, #btnAddKey, #extraKeyList input, #extraKeyList button, #esSave';
+  let savingKeys = false;
+  function setKeyControlsDisabled(disabled){
+    savingKeys = disabled;
+    $$(keyControls).forEach(control => { control.disabled = disabled; });
+    syncKeyActions();
+  }
+  function showSavedPrimary(){
+    primaryKey.value = e.api_key || '';
+    if (primaryKey.type === 'text') toggleReveal('esKey','esKeyEye');
+  }
+  function syncKeyActions(){
+    const primary = primaryKey.value.trim();
+    const primaryEdited = primary !== (e.api_key || '') && primary !== _revealedSecrets?.api_key;
+    primaryStatus.hidden = primaryEdited;
+    $('#esResetPrimaryKey').disabled = savingKeys || primaryEdited;
+    keyList.querySelectorAll('.kyReset').forEach(button => {
+      const row = button.closest('.kyrow');
+      const index = Number(button.dataset.saved);
+      const value = row.querySelector('.kyInput').value.trim();
+      const edited = value !== extraKeys[index] && value !== _revealedSecrets?.extra_keys?.[index];
+      row.querySelector('.kyStatus').hidden = edited;
+      button.disabled = savingKeys || edited;
+    });
+  }
+  let keyStatusRequest = 0;
   const keyStatusLabel = state => {
     if(state?.exhausted_until){
       const time=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(state.exhausted_until*1000));
       return 'Exhausted until '+time+' IST';
     }
-    return state?.active?'Active':'';
+    return state ? (state.active ? 'Active' : 'Available') : '';
   };
   async function refreshKeyStatus(){
+    const request = ++keyStatusRequest;
     const result=await apiGet('/admin/endpoint/'+e.id+'/key-status');
-    if($('#esPrimaryKeyStatus'))$('#esPrimaryKeyStatus').textContent=keyStatusLabel(result.keys[0]);
-    $$('#extraKeyList .kyStatus').forEach(el=>{el.textContent=keyStatusLabel(result.keys[Number(el.dataset.saved)+1]);});
+    if(request !== keyStatusRequest || result.key_revision !== e.key_revision) return;
+    primaryStatus.textContent=keyStatusLabel(result.keys[0]);
+    keyList.querySelectorAll('.kyStatus').forEach(el=>{el.textContent=keyStatusLabel(result.keys[Number(el.dataset.saved)+1]);});
+  }
+  async function resetKey(index){
+    if (savingKeys) return;
+    setKeyControlsDisabled(true);
+    try{
+      const result = await api('/admin/endpoint/key-reset',{id:e.id,index,key_revision:e.key_revision});
+      const previousRevision = e.key_revision;
+      e = {...e, key_revision:result.key_revision};
+      const saved = ST.endpoints.find(row => row.id === e.id);
+      if (saved?.key_revision === previousRevision) rememberEndpoint({...saved, key_revision:e.key_revision});
+      if (!keyList.isConnected) return;
+      refreshKeyStatus().catch(()=>{});
+      toast(index === undefined ? 'All key cooldowns cleared' : 'Key cooldown cleared','ok');
+    }catch(err){toast(err.message||'Could not reset key','bad');}
+    finally{if (keyList.isConnected) setKeyControlsDisabled(false);}
   }
 
   function renderKeyRows() {
-    const host = $('#extraKeyList');
-    if (!host) return;
-    host.innerHTML = keyRows.length
+    keyList.innerHTML = keyRows.length
       ? keyRows.map((k, i) => `
         <div class="kyrow">
           <div class="revealrow">
             <input class="kyInput" data-idx="${i}" type="password" value="${esc(k.val)}"
-                   placeholder="sk-\u2026" autocomplete="off" spellcheck="false">
+                   placeholder="sk-..." aria-label="Additional API key ${i+1}" autocomplete="off" spellcheck="false">
             <button class="eyebtn kyEye" data-idx="${i}" type="button" title="Show key"
                     aria-label="Show key" aria-pressed="false">${EYE_SVG}</button>
           </div>
-          ${k.savedIndex===undefined?'':`<span class="fhint kyStatus" data-saved="${k.savedIndex}"></span><button class="chipbtn kyPrimary" type="button" data-saved="${k.savedIndex}">Set Primary</button>`}
-          <button class="kydel" data-idx="${i}" type="button" title="Remove this key"
-                  aria-label="Remove this key">\u00d7</button>
+          <div class="kyActions">
+            ${k.savedIndex===undefined?'':`<span class="kyStatus" data-saved="${k.savedIndex}"></span>
+              <button class="chipbtn kyPrimary" type="button" data-idx="${i}">Set Primary</button>
+              <button class="chipbtn kyReset" type="button" data-saved="${k.savedIndex}" aria-label="Reset additional API key ${i+1}">Reset</button>`}
+            <button class="chipbtn kydel" data-idx="${i}" type="button" title="Remove this key"
+                    aria-label="Remove additional API key ${i+1}">&times;</button>
+          </div>
         </div>`).join('')
       : '<div class="kyempty">No additional keys. The primary key above is used on its own.</div>';
 
     $$('#extraKeyList .kyInput').forEach(el => {
-      el.onchange = () => { keyRows[+el.dataset.idx].val = el.value.trim(); };
+      el.oninput = () => {
+        keyRows[+el.dataset.idx].val = el.value.trim();
+        syncKeyActions();
+      };
     });
     $$('#extraKeyList .kyEye').forEach(b => {
       b.onclick = async () => {
@@ -1920,12 +1984,14 @@ function openEndpointSettings(e){
         // Reveal the real spare key on demand (state ships it masked). Fetch once.
         if(inp.type === 'password' && _is_masked_val(inp.value)){
           try{
+            const key = keyRows[+b.dataset.idx];
+            const savedIndex = key.savedIndex;
+            const original = inp.value;
             const s = await _ensureRealSecrets();
-            const idx = +b.dataset.idx;
-            const savedIndex=keyRows[idx].savedIndex;
-            if(s && Array.isArray(s.extra_keys) && typeof s.extra_keys[savedIndex] === 'string'){
+            if (!s || !inp.isConnected || inp.value !== original) return;
+            if(Array.isArray(s.extra_keys) && typeof s.extra_keys[savedIndex] === 'string'){
               inp.value = s.extra_keys[savedIndex];
-              keyRows[idx].val = inp.value;
+              key.val = inp.value;
             }
           }catch(err){ toast('Could not reveal key: '+(err.message||'error'),'bad'); return; }
         }
@@ -1940,17 +2006,50 @@ function openEndpointSettings(e){
     $$('#extraKeyList .kydel').forEach(b => {
       b.onclick = () => { keyRows.splice(+b.dataset.idx, 1); renderKeyRows(); };
     });
+    $$('#extraKeyList .kyReset').forEach(b=>b.onclick=()=>resetKey(Number(b.dataset.saved)+1));
     $$('#extraKeyList .kyPrimary').forEach(b=>b.onclick=async()=>{
+      if (savingKeys) return;
+      const key = keyRows[Number(b.dataset.idx)];
+      const index = key.savedIndex;
+      const primaryValue = primaryKey.value.trim();
+      if ((key.val !== extraKeys[index] && key.val !== _revealedSecrets?.extra_keys?.[index])
+          || (primaryValue !== (e.api_key || '') && primaryValue !== _revealedSecrets?.api_key)) {
+        toast('Save edited keys before setting a new primary','bad');
+        return;
+      }
+      secretGeneration++;
+      setKeyControlsDisabled(true);
       try{
-        const r=await api('/admin/endpoint/key-primary',{id:e.id,index:Number(b.dataset.saved)});
-        _revealedSecrets=null;
-        $('#esKey').value=r.endpoint.api_key||'';
-        if($('#esKey').type==='text')toggleReveal('esKey','esKeyEye');
-        keyRows=JSON.parse(r.endpoint.extra_keys||'[]').map((v,i)=>({uid:'k'+(_uidSeq++),val:v,savedIndex:i}));
+        const r=await api('/admin/endpoint/key-primary',{id:e.id,index,key_revision:e.key_revision});
+        rememberEndpoint(r.endpoint);
+        if (!keyList.isConnected) return;
+        if (r.keys_changed_again) {
+          closeModal('epSetModal');
+          toast('Saved keys changed again. Reopen Endpoint Settings to see the current keys.','bad');
+          return;
+        }
+        const priorSecrets = _revealedSecrets;
+        clearRevealedSecrets();
+        const saved = JSON.parse(r.endpoint.extra_keys||'[]');
+        const oldPrimaryAdded = saved.length === extraKeys.length;
+        keyRows = keyRows.filter(row => row !== key);
+        keyRows.forEach(row => {
+          if (row.savedIndex !== undefined) {
+            const previous = row.savedIndex;
+            row.savedIndex += Number(oldPrimaryAdded) - Number(previous > index);
+            if (row.val === priorSecrets?.extra_keys?.[previous]) row.val = saved[row.savedIndex];
+          }
+        });
+        if (oldPrimaryAdded) keyRows.unshift({val:saved[0],savedIndex:0});
+        extraKeys = saved;
+        e = r.endpoint;
+        if (primaryKey.value.trim() === primaryValue) showSavedPrimary();
         renderKeyRows();await refresh();
       }catch(err){toast(err.message||'Could not set primary key','bad');}
+      finally{if (keyList.isConnected) setKeyControlsDisabled(false);}
     });
     refreshKeyStatus().catch(()=>{});
+    syncKeyActions();
     // The rotation-trigger field only makes sense once there is somewhere to rotate to.
     const kw = $('#krulesWrap');
     if (kw) kw.classList.toggle('show', keyRows.length > 0);
@@ -1987,13 +2086,15 @@ function openEndpointSettings(e){
   }
 
   let _epSortable = null;
+  let directEnabled = priorityKeys.includes('direct');
 
   function renderPriority() {
     // Only rows with an actual value participate  -  an empty input is not a proxy.
     const active = ['scrape.do'].filter(() => $('#tgScrape').classList.contains('on'))
       .concat(currentCustomProxies.filter(p => p.val).map(p => p.uid));
     if ($('#tgWebshare').classList.contains('on')) active.push('webshare');
-    if (priorityKeys.includes('direct')) active.push('direct');
+    if (directEnabled) active.push('direct');
+    $('#btnAddDirect').textContent = directEnabled ? 'Remove Direct' : '+ Add Direct';
 
     priorityKeys = priorityKeys.filter(k => active.includes(k));
     active.forEach(k => { if (!priorityKeys.includes(k)) priorityKeys.push(k); });
@@ -2004,7 +2105,7 @@ function openEndpointSettings(e){
       const fbOn = $('#tgFallback').classList.contains('on');
       const hint = fbOn 
         ? 'No dedicated proxies enabled \u2014 routing via Free Proxy Pool.'
-        : 'No dedicated proxies enabled \u2014 routing Direct (Server IP).';
+        : 'No proxy route configured. Add a proxy or enable Direct.';
       $('#priorityList').innerHTML = `<div style="font-size:11px;color:var(--ink-faint);font-style:italic">${hint}</div>`;
       return;
     }
@@ -2085,9 +2186,17 @@ function openEndpointSettings(e){
   // swap them into the fields, so click-to-show shows the genuine key. Cached so a
   // hide/show toggle doesn't refetch. A masked-echo save is still dropped server-side.
   let _revealedSecrets = null;
+  let secretGeneration = 0;
+  function clearRevealedSecrets(){
+    secretGeneration++;
+    _revealedSecrets = null;
+  }
   async function _ensureRealSecrets(){
     if(_revealedSecrets) return _revealedSecrets;
-    _revealedSecrets = await api('/admin/endpoint/key', {id: e.id});
+    const generation = secretGeneration;
+    const secrets = await api('/admin/endpoint/key', {id: e.id, key_revision:e.key_revision});
+    if (generation !== secretGeneration || !keyList.isConnected) return null;
+    _revealedSecrets = secrets;
     return _revealedSecrets;
   }
   async function revealEndpointKey(){
@@ -2095,26 +2204,32 @@ function openEndpointSettings(e){
     if(!inp || !btn) return;
     // Going from hidden -> shown: make sure the real key is in the field first.
     if(inp.type === 'password'){
+      const original = inp.value;
       try{
         const s = await _ensureRealSecrets();
+        if (!s || !inp.isConnected || inp.value !== original) return;
         if(_is_masked_val(inp.value) && s && typeof s.api_key === 'string') inp.value = s.api_key;
       }catch(err){ toast('Could not reveal key: '+(err.message||'error'),'bad'); return; }
     }
     toggleReveal('esKey','esKeyEye');
   }
   $('#esKeyEye') && ($('#esKeyEye').onclick = revealEndpointKey);
+  primaryKey.oninput = syncKeyActions;
   $('#esWebshareApiKeyEye').onclick=async()=>{
     const inp=$('#esWebshareApiKey');
     if(inp.type==='password'&&_is_masked_val(inp.value)){
-      try{inp.value=(await _ensureRealSecrets()).webshare_api_key||'';}
+      const original = inp.value;
+      try{
+        const secrets = await _ensureRealSecrets();
+        if (!secrets || !inp.isConnected || inp.value !== original) return;
+        inp.value=secrets.webshare_api_key||'';
+      }
       catch(err){toast(err.message||'Could not reveal Webshare key','bad');return;}
     }
     toggleReveal('esWebshareApiKey','esWebshareApiKeyEye');
   };
-  $('#esResetKeys').onclick=async()=>{
-    try{await api('/admin/endpoint/key-reset',{id:e.id});await refreshKeyStatus();toast('Key exhaustion cleared','ok');}
-    catch(err){toast(err.message||'Could not reset keys','bad');}
-  };
+  $('#esResetKeys').onclick=()=>resetKey();
+  $('#esResetPrimaryKey').onclick=()=>resetKey(0);
 
   $('#tgScrape').onclick = () => {
     const toggle = $('#tgScrape');
@@ -2130,10 +2245,8 @@ function openEndpointSettings(e){
   };
 
   $('#btnAddDirect').onclick = () => {
-    if (priorityKeys.includes('direct')) { toast('Direct exit already in priority list', 'ok'); return; }
-    priorityKeys.push('direct');
+    directEnabled = !directEnabled;
     renderPriority();
-    toast('Added Direct (Server IP) to priority list', 'ok');
   };
 
   $('#btnAddProxy').onclick = () => {
@@ -2151,8 +2264,7 @@ function openEndpointSettings(e){
   };
 
   $('#btnAddKey').onclick = () => {
-    if (keyRows.length >= 8) { toast('Up to 8 additional keys per endpoint', 'bad'); return; }
-    keyRows.push({uid: 'k' + (_uidSeq++), val: ''});
+    keyRows.push({val: ''});
     renderKeyRows();
     const last = $$('#extraKeyList .kyInput').pop();
     if (last) last.focus();
@@ -2465,12 +2577,14 @@ function openEndpointSettings(e){
 
   openModal('epSetModal');
   $('#esSave').onclick=async()=>{
+    if (savingKeys) return;
     const btn=$('#esSave');
     $$('#customProxyList .pxInput').forEach(el => { currentCustomProxies[+el.dataset.idx].val = el.value.trim(); });
     // Read the key inputs straight from the DOM: a value typed and saved without
     // blurring the field never fired `change`, so relying on that alone would drop it.
     $$('#extraKeyList .kyInput').forEach(el => { keyRows[+el.dataset.idx].val = el.value.trim(); });
-    const finalExtraKeys = keyRows.map(k => k.val).filter(Boolean);
+    const finalExtraKeys = keyRows.filter(k => k.val);
+    const submittedPrimary = primaryKey.value.trim();
     const finalScrapeToken = $('#tgScrape').classList.contains('on') ? $('#esScrapeToken').value.trim() : '';
     const kept = currentCustomProxies.filter(p => p.val);
     const finalCustomProxies = kept.map(p => p.val);
@@ -2478,6 +2592,7 @@ function openEndpointSettings(e){
 
     // Map the uid-based draft back to the `custom_N` wire format using the
     // FINAL compacted array, so the saved order matches the visible order.
+    renderPriority();
     const finalPriority = priorityKeys.map(k => {
       if (k === 'scrape.do') return finalScrapeToken ? 'scrape.do' : null;
       if (k === 'webshare') return $('#tgWebshare').classList.contains('on') ? 'webshare' : null;
@@ -2486,13 +2601,17 @@ function openEndpointSettings(e){
       return idx >= 0 ? `custom_${idx}` : null;
     }).filter(Boolean);
 
-    btn.disabled=true;btn.textContent='Saving\u2026';
+    secretGeneration++;
+    setKeyControlsDisabled(true);
+    btn._origLabel = 'Save endpoint';
+    btn.textContent='Saving\u2026';
     try{
-    await api('/admin/endpoint/update',{
+    const result = await api('/admin/endpoint/update',{
       id:e.id,
+      key_revision:e.key_revision,
       name:$('#esName').value.trim(),
       url:$('#esUrl').value.trim(),
-      api_key:$('#esKey').value.trim(),
+      api_key:submittedPrimary,
       model_override:$('#esMod').value.trim(),
       failover_trigger_keywords:$('#esKw').value.trim(),
       endpoint_failover_keywords:$('#esEpKw').value.trim(),
@@ -2504,13 +2623,23 @@ function openEndpointSettings(e){
       webshare_auto_switch_on_key_change: $('#tgWebshareAuto').classList.contains('on') ? 1 : 0,
       webshare_api_key: $('#esWebshareApiKey').value.trim(),
       strip_cross_resource_responses_ids: $('#esStripResponsesIds').classList.contains('on') ? 1 : 0,
-      extra_keys: JSON.stringify(finalExtraKeys),
+      extra_keys: JSON.stringify(finalExtraKeys.map(k => k.val)),
+      extra_key_indices: finalExtraKeys.map(k => k.savedIndex ?? null),
       key_failover_keywords: ($('#esKeyKw') ? $('#esKeyKw').value.trim() : ''),
       daily_key_reset_ist: $('#esDailyKeyReset').value,
       fx_flags: JSON.stringify(Object.assign({}, _epFx, $('#esFxUpstreamStreaming') ? {fx_upstream_streaming: $('#esFxUpstreamStreaming').classList.contains('on') ? '1' : '0'} : {})),
       fx_upstream_streaming: ($('#esFxUpstreamStreaming') ? ($('#esFxUpstreamStreaming').classList.contains('on') ? 1 : 0) : (_epFx['fx_upstream_streaming'] !== '0' ? 1 : 0)),
       translation_config: _txChainValue()
     });
+    rememberEndpoint(result.endpoint);
+    if (keyList.isConnected) {
+      e = result.endpoint;
+      extraKeys = JSON.parse(e.extra_keys || '[]');
+      keyRows = extraKeys.map((val,savedIndex) => ({val,savedIndex}));
+      clearRevealedSecrets();
+      if (primaryKey.value.trim() === submittedPrimary) showSavedPrimary();
+      renderKeyRows();
+    }
     // The dialog deliberately stays open. This is a settings surface  -  the operator is
     // often adjusting several fields, and closing it the moment one save lands both hides
     // the confirmation and forces a re-open to continue. Add endpoint closes instead,
@@ -2518,12 +2647,13 @@ function openEndpointSettings(e){
     toast('Endpoint settings saved','ok');
     _flashSaved(btn);
     await refresh();await loadRouting();
-      btn.disabled=false;
     }catch(err){
       toast('Save failed: '+(err.message||'error'),'bad');
       // Only the failure path restores the label  -  on success _flashSaved owns it and
       // puts the original back after its own timeout.
-      btn.disabled=false;btn.textContent='Save endpoint';
+      btn.textContent='Save endpoint';
+    }finally{
+      if (keyList.isConnected) setKeyControlsDisabled(false);
     }
   };
 }

@@ -28,3 +28,20 @@ scratch/
 *.bak*
 __pycache__/
 .pytest_cache/
+
+# never ship local backups, DB copies or credential material
+*.bak
+*.bak-*
+*.bak[0-9]*
+*.orig
+*.rej
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db-wal
+*.db-shm
+scratch/
+secrets/
+*.pem
+*.key
+credentials*

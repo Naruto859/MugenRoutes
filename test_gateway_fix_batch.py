@@ -112,7 +112,7 @@ def test_parallel_choices_and_native_sse():
 
 def test_count_tokens_preserves_the_anthropic_side_route(database):
     _, eid = db.add_endpoint("https://unit.invalid/v1/messages", api_key="upstream-unit")
-    db.update_endpoint(eid, proxy_fallback=0)
+    db.update_endpoint(eid, proxy_fallback=0, proxy_priority='["direct"]')
     observed = []
 
     def handler(request):
