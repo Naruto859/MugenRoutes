@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Test whole-text placeholder masking for LLM translation backends.
+"""T4: whole-text placeholder masking for LLM translation backends (2026-09-23).
 
-Whole-text translation preserves grammar across protected code, URLs, and JSON.
+Root cause fixed here: the per-fragment path translated each prose span BETWEEN
+protected code/URL/JSON spans independently, which shatters sentence grammar for
+an LLM backend (measured: "Boss, I `auth.py` I need to fix a bug ..."). LLM
+backends now mask every protected span as a nonce placeholder and translate the
+WHOLE message in one call, then restore the spans byte-for-byte.
 
 These tests use a deterministic fake translator (no network) so they assert the
 CONTRACT, not a live model:
@@ -12,7 +16,8 @@ CONTRACT, not a live model:
 """
 import asyncio, json, sys, unittest
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 from app import language_translate as LT
 from app import llm_translate as LLM
@@ -31,8 +36,8 @@ class _FakeLLM:
     def __init__(self, transform=None):
         self.calls = []
         self._transform = transform or (lambda s: s.replace(
-            "\u092e\u0941\u091d\u0947", "I need to").replace("\u0920\u0940\u0915 \u0915\u0930\u0928\u093e \u0939\u0948", "must fix")
-            .replace("\u0928\u092e\u0938\u094d\u0924\u0947", "hello"))
+            "मुझे", "I need to").replace("ठीक करना है", "must fix")
+            .replace("नमस्ते", "hello"))
 
     async def __call__(self, text):
         self.calls.append(text)
@@ -41,9 +46,9 @@ class _FakeLLM:
 
 class MaskingUnitTests(unittest.TestCase):
     def test_mask_restore_roundtrip_byte_for_byte(self):
-        text = ("Avery, mujhe `auth.py` ka bug fix karna hai, doc "
+        text = ("Boss, mujhe `auth.py` ka bug fix karna hai, doc "
                 "https://api.example.com/v1/docs par hai, args "
-                '{"id":"toolu_bdrk_01ABC","path":"/path/to/file"} the.')
+                '{"id":"toolu_bdrk_01ABC","path":"/root/x"} the.')
         masked, spans, nonce = LT._mask_protected(text)
         # every protected span pulled out; none of them remain in the masked prose
         for span in spans:
@@ -53,16 +58,16 @@ class MaskingUnitTests(unittest.TestCase):
         self.assertEqual(restored, text)
 
     def test_whole_message_single_call_not_fragmented(self):
-        text = ("mujhe `auth.py` ka bug \u0920\u0940\u0915 \u0915\u0930\u0928\u093e \u0939\u0948 aur uska doc "
-                "https://example.invalid/y par hai")
+        text = ("mujhe `auth.py` ka bug ठीक करना है aur uska doc "
+                "https://x.io/y par hai")
         fake = _FakeLLM()
         out, changed = asyncio.run(LT.translate_text(text, fake))
-        # ONE call carrying the whole masked message  -  not one call per fragment
+        # ONE call carrying the whole masked message — not one call per fragment
         self.assertEqual(len(fake.calls), 1)
         self.assertTrue(changed)
         # protected spans survive byte-for-byte
         self.assertIn("`auth.py`", out)
-        self.assertIn("https://example.invalid/y", out)
+        self.assertIn("https://x.io/y", out)
         # no placeholder leaked into the final text
         self.assertNotIn("ZZ", out)
 
@@ -70,7 +75,7 @@ class MaskingUnitTests(unittest.TestCase):
         body = json.dumps({
             "model": "m",
             "messages": [{"role": "user", "content":
-                "Avery, mujhe `make_token()` ka bug fix karna hai. Model "
+                "Boss, mujhe `make_token()` ka bug fix karna hai. Model "
                 "claude-opus-4-8 use karo, doc https://api.example.com/v1/docs "
                 'par hai aur args {"tool":"x","id":"toolu_bdrk_9"} the.'}],
         }).encode()

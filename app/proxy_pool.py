@@ -29,7 +29,7 @@ _RANK = {"ok": 0, "unknown": 1, "unhealthy": 2, "banned": 3}
 # Lock file path - cron job creates this while running
 LOCK_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "monitor.lock")
 
-#   Batch test state (in-memory, per-process)
+# Batch test state (in-memory, per-process)
 _batch_state = {
     "consecutive_fails": 0,        # consecutive proxy failures in request flow
     "ready_queue": [],              # pre-tested working proxy dicts
@@ -38,7 +38,7 @@ _batch_state = {
 }
 _batch_lock = threading.Lock()
 
-#   Hot Pool state (in-memory verified proxies)
+# Hot Pool state (in-memory verified proxies)
 _hot_pool = {
     "proxies": [],          # list of verified working proxy dicts
     "last_refresh": 0,      # timestamp of last refresh
@@ -71,7 +71,7 @@ def ordered_for_request(max_n):
     """Build the per-request proxy attempt list.
 
     auto_rotation = "0" (default): ONE dedicated proxy (settings.dedicated_proxy_id),
-    repeated max_n times so transient WAF/timeout retries hit the SAME exit IP \u2014 the
+    repeated max_n times so transient WAF/timeout retries hit the SAME exit IP, the
     endpoint always sees one stable "real user" address, never a switch.
 
     auto_rotation = "1": pinned proxy first (2 in-place tries), then the rest of the
@@ -81,7 +81,7 @@ def ordered_for_request(max_n):
     BATCH TEST INTEGRATION: if the ready_queue has pre-tested proxies,
     those are placed at the front of the candidate list for minimal latency.
 
-    Ban status is intentionally IGNORED \u2014 a WAF challenge is transient (the residential
+    Ban status is intentionally IGNORED because a WAF challenge is transient (the residential
     IP/cookie resets), so a single bad response must not drop a proxy out of service.
     This is what stops the old "every proxy banned -> pool empty -> 503" bug.
     """
@@ -202,7 +202,7 @@ def _maybe_trigger_batch_test():
             return
         _batch_state["batch_running"] = True
 
-    # Fire and forget  -  runs in the existing event loop
+    # Schedule the batch in the existing event loop.
     try:
         loop = asyncio.get_running_loop()
         loop.create_task(_run_batch_test())
@@ -260,7 +260,7 @@ async def _run_batch_test():
             _batch_state["ready_queue"] = refreshed
             _batch_state["consecutive_fails"] = 0  # reset after batch test
 
-        log.info("batch-test: done \u2014 %d/%d working, queued for next request",
+        log.info("batch-test: %d/%d working, queued for next request",
                  len(working), len(candidates))
 
     except Exception as exc:
@@ -381,10 +381,10 @@ async def _hot_pool_refresh():
         # Get top candidates from DB sorted by latency
         candidates = db.get_hot_pool_candidates(limit=test_count)
         if not candidates:
-            _hp_log("\u26a0\ufe0f No candidates found in DB")
+            _hp_log("No candidates found in DB")
             return
         
-        _hp_log(f"\U0001f504 Testing {len(candidates)} candidates... (API Test: {'ON' if api_test_enabled else 'OFF'})")
+        _hp_log(f"Testing {len(candidates)} candidates... (API Test: {'ON' if api_test_enabled else 'OFF'})")
         
         test_concurrency = int(db.get_setting("hot_pool_concurrency", "20") or 20)
         sem = asyncio.Semaphore(max(1, test_concurrency))
@@ -421,12 +421,12 @@ async def _hot_pool_refresh():
         if best:
             fastest = best[0].get("hot_latency", "?")
             slowest = best[-1].get("hot_latency", "?")
-            _hp_log(f"\u2705 Pool refreshed: {len(best)}/{len(candidates)} passed (fastest: {fastest}ms, slowest: {slowest}ms)")
+            _hp_log(f"Pool refreshed: {len(best)}/{len(candidates)} passed (fastest: {fastest}ms, slowest: {slowest}ms)")
         else:
-            _hp_log(f"\u274c No working proxies found from {len(candidates)} candidates")
+            _hp_log("No working proxies found from the candidates")
     
     except Exception as exc:
-        _hp_log(f"\u274c Refresh error: {exc}")
+        _hp_log(f"Refresh error: {exc}")
     finally:
         with _hot_lock:
             _hot_pool["refreshing"] = False
@@ -495,7 +495,7 @@ async def hot_pool_loop():
             if enabled:
                 await _hot_pool_refresh()
         except Exception as e:
-            _hp_log(f"\U0001f4a5 LOOP CRASH: {e}")
+            _hp_log(f"LOOP CRASH: {e}")
         await asyncio.sleep(interval)
 
 

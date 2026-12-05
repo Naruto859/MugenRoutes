@@ -96,12 +96,36 @@ def _sanitize_state_settings(s):
 def _sanitize_endpoint(ep):
     """Redact per-endpoint API/proxy-provider keys and the extra_keys list."""
     ep = dict(ep)
+    # The dashboard echoes this back on every key-mutating call so the backend can
+    # reject a save built from a stale view. Ship it explicitly: a response without
+    # it made the client post `key_revision: undefined` (dropped by JSON), which the
+    # admin routes answer with 400 "A saved key revision is required".
+    try:
+        ep["key_revision"] = int(ep.get("key_revision") or 0)
+    except (TypeError, ValueError):
+        ep["key_revision"] = 0
     if "api_key" in ep:
         ep["api_key"] = _mask_secret(ep.get("api_key"))
     if "scrape_do_token" in ep:
         ep["scrape_do_token"] = _mask_secret(ep.get("scrape_do_token"))
     if "webshare_api_key" in ep:
         ep["webshare_api_key"] = _mask_secret(ep.get("webshare_api_key"))
+    # Per-endpoint temperature/top_p switch. Ship three fields so the dashboard never
+    # has to guess: `forward_sampling` (0/1/None = follow the model default),
+    # `_effective` (what the request path will actually do now) and `_default`
+    # (true when no explicit choice has been saved yet).
+    try:
+        raw_fs = ep.get("forward_sampling")
+        ep["forward_sampling"] = (None if raw_fs is None or str(raw_fs).strip() == ""
+                                  else int(raw_fs))
+    except (TypeError, ValueError):
+        ep["forward_sampling"] = None
+    ep["forward_sampling_default"] = ep["forward_sampling"] is None
+    try:
+        ep["forward_sampling_effective"] = (
+            1 if forwarder._forward_sampling(ep, ep.get("model_override") or "") else 0)
+    except Exception:
+        ep["forward_sampling_effective"] = 1
     if "extra_keys" in ep:
         raw = ep.get("extra_keys") or "[]"
         try:
@@ -300,7 +324,7 @@ def _build_proxy_url(ptype, host, port, user, pw):
 
 
 # ---------------- dashboard ----------------
-_NOCACHE = {"Cache-Control": "no-cache, no-store, must-revalidate",
+_NOCACHE = {"Cache-Control": "no-store, no-cache, must-revalidate",
             "Pragma": "no-cache", "Expires": "0"}
 
 
@@ -463,6 +487,14 @@ def _validated_endpoint_fields(payload):
             if payload[field] not in (True, False, 0, 1, "0", "1"):
                 raise HTTPException(400, f"{field} must be boolean or 0/1")
             fields[field] = int(payload[field])
+    if "forward_sampling" in payload:
+        value = payload["forward_sampling"]
+        if value is None or value == "":
+            fields["forward_sampling"] = None
+        elif value in (True, False, 0, 1, "0", "1"):
+            fields["forward_sampling"] = int(value)
+        else:
+            raise HTTPException(400, "forward_sampling must be 0, 1 or null")
     if "webshare_api_key" in payload:
         value = payload["webshare_api_key"] or ""
         if not isinstance(value, str) or not value.isascii():
@@ -606,7 +638,12 @@ async def endpoint_key_reset(payload: dict, x_admin_token: str = Header(default=
         raise HTTPException(409, str(exc)) from None
     row = db.get_endpoint(eid)
     await forwarder.reconcile_endpoint_keys(row)
-    return {"ok": True, "key_revision": row["key_revision"]}
+    row = db.get_endpoint(eid) or row
+    # Always echo the refreshed endpoint: the dashboard replaces its local row from
+    # this object, and a response without it left the modal holding a stale
+    # key_revision (next Save then answered 409 while the UI blamed "undefined id").
+    return {"ok": True, "key_revision": row["key_revision"],
+            "endpoint": _sanitize_endpoint(row)}
 
 
 @app.post("/admin/endpoint/key-primary")
@@ -625,7 +662,8 @@ async def endpoint_key_primary(payload: dict, x_admin_token: str = Header(defaul
     current = db.get_endpoint(eid)
     if not current:
         raise HTTPException(404, "Endpoint not found")
-    return {"endpoint": _sanitize_endpoint(current),
+    return {"ok": True,
+            "endpoint": _sanitize_endpoint(current),
             "keys_changed_again": current["key_revision"] != row["key_revision"]}
 
 

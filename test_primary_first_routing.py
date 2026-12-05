@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Regression tests for primary-first routing.
+"""Regression tests for the PRIMARY-FIRST routing hierarchy (Boss, 2026-09-15).
+
+Boss's rule, in his words: "primary set hai wo primary rehna chahiye — wo open
+hai ya nahi usse fark nahi padta... native nahi jayega, hamesha jo primary hai
+wo primary hai". And for the fallthrough: "primary agar fail ho jaye to wo
+pehle anthropic wale ko try karega... lekin agar saara OpenAI fail ho gaya"
+— i.e. after the primary, NATIVE-dialect endpoints come next, and only when
+those are exhausted do the format-translated ones get tried.
 
 Expected order for a client dialect K, given a priority-ordered target list
 whose FIRST entry is the operator's primary:
@@ -12,7 +19,7 @@ whose FIRST entry is the operator's primary:
 import sys
 import unittest
 
-
+sys.path.insert(0, "/root/gw-preview/repo")
 from app import forwarder as F
 
 
@@ -59,7 +66,7 @@ class PrimaryFirstTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in sel], [1, 4, 2, 3, 5])
 
     # --- Format translation OFF: translated endpoints (including a
-    #     cross-dialect primary) are dropped  -  they cannot serve the body.
+    #     cross-dialect primary) are dropped — they cannot serve the body.
     #     A cross-dialect primary needs translation to carry the request,
     #     so with the global toggle OFF it is excluded, not "always first".
 
@@ -69,7 +76,7 @@ class PrimaryFirstTests(unittest.TestCase):
 
     def test_format_off_same_dialect_primary_kept_first(self):
         # Primary SPEAKS the client's dialect: stays first even with the
-        # global toggle OFF  -  no translation needed to serve it.
+        # global toggle OFF — no translation needed to serve it.
         targets = [mk(1, "anthropic", primary=True), mk(2, "anthropic"),
                    mk(3, "openai")]
         sel = F._dialect_eligible_targets(targets, "anthropic", False)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Test custom LLM translation backends.
+"""T2: LLMTranslator — custom LLM translation backend (2026-09-14).
 
-Coverage includes:
+Boss's requirements encoded as tests:
 - api_mode-aware request shape (anthropic_messages | chat_completions)
 - max_output_tokens: 0=AUTO -> int(input_tokens*1.5)+256; or a fixed user value
 - RPM pacing: 30 RPM backend must not fire more than 30 calls in the first
@@ -13,7 +13,8 @@ Coverage includes:
 import asyncio, json, sys, time, unittest
 from unittest.mock import patch
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 
 class Responder:
@@ -59,7 +60,7 @@ class LLMTranslatorTests(unittest.TestCase):
         from app import llm_translate
         r = Responder(replies=["Hello world"])
         tr = self._tr(backend_row(), r)
-        out = asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e"))
+        out = asyncio.run(tr("नमस्ते दुनिया"))
         self.assertEqual(out, "Hello world")
         c = r.calls[0]
         self.assertTrue(c["url"].endswith("/chat/completions"), c["url"])
@@ -85,16 +86,16 @@ class LLMTranslatorTests(unittest.TestCase):
         from app import llm_translate
         r = Responder(replies=["ok"])
         tr = self._tr(backend_row(), r)
-        asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        asyncio.run(tr("नमस्ते"))
         # formula contract: int(max(1, chars/2.8) * 1.5) + 256
         import math
-        expected = int(max(1, int(len("\u0928\u092e\u0938\u094d\u0924\u0947") / 2.8)) * 1.5) + 256
+        expected = int(max(1, int(len("नमस्ते") / 2.8)) * 1.5) + 256
         self.assertEqual(r.calls[0]["payload"]["max_tokens"], expected)
         # and a bigger input must yield a bigger budget (dynamic scaling)
         r2 = Responder(replies=["ok"])
         tr2 = self._tr(backend_row(), r2)
-        asyncio.run(tr2("\u0928\u092e\u0938\u094d\u0924\u0947 " * 100))
-        expected2 = int(max(1, int(len("\u0928\u092e\u0938\u094d\u0924\u0947 " * 100) / 2.8)) * 1.5) + 256
+        asyncio.run(tr2("नमस्ते " * 100))
+        expected2 = int(max(1, int(len("नमस्ते " * 100) / 2.8)) * 1.5) + 256
         self.assertEqual(r2.calls[0]["payload"]["max_tokens"], expected2)
         self.assertGreater(expected2, expected)
 
@@ -102,7 +103,7 @@ class LLMTranslatorTests(unittest.TestCase):
         from app import llm_translate
         r = Responder(replies=["ok"])
         tr = self._tr(backend_row(max_output_tokens=100), r)
-        asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        asyncio.run(tr("नमस्ते"))
         self.assertEqual(r.calls[0]["payload"]["max_tokens"], 100)
 
     def test_rpm_bucket_paces_31st_call(self):
@@ -112,7 +113,7 @@ class LLMTranslatorTests(unittest.TestCase):
         async def run():
             outs = []
             for _ in range(32):
-                outs.append(await tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+                outs.append(await tr("नमस्ते"))
             return outs
         t0 = time.monotonic()
         outs = asyncio.run(run())
@@ -135,7 +136,7 @@ class LLMTranslatorTests(unittest.TestCase):
                                               "content": "via-second"}}]})
         f = Flaky()
         tr = self._tr(backend_row(), f)
-        out = asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        out = asyncio.run(tr("नमस्ते"))
         self.assertEqual(out, "via-second")
         self.assertEqual(f.n, 2)
 
@@ -143,7 +144,7 @@ class LLMTranslatorTests(unittest.TestCase):
         from app import llm_translate
         r = Responder(replies=["ok"])
         tr = self._tr(backend_row(system_prompt="CUSTOM PROMPT XYZ"), r)
-        asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        asyncio.run(tr("नमस्ते"))
         self.assertEqual(r.calls[0]["payload"]["messages"][0]["content"],
                          "CUSTOM PROMPT XYZ")
 
@@ -151,19 +152,19 @@ class LLMTranslatorTests(unittest.TestCase):
         from app import llm_translate
         r = Responder(replies=["big ok"])
         tr = self._tr(backend_row(chunk_chars=8000), r)
-        text = "\u092f\u0939 \u090f\u0915 \u0932\u0902\u092c\u093e \u0939\u093f\u0902\u0926\u0940 \u0935\u093e\u0915\u094d\u092f \u0939\u0948 " * 300  # ~6600 chars
+        text = "यह एक लंबा हिंदी वाक्य है " * 300  # ~6600 chars
         asyncio.run(tr(text))
         # one call, whole text (under 8000)
         self.assertEqual(len(r.calls), 1)
         sent = r.calls[0]["payload"]["messages"][1]["content"]
         self.assertEqual(sent, text)
 
-    # Configurable request timeout.
+    # -- configurable timeout (Boss 2026-09-14: "hardcoded mat rakho") ----------
     def test_timeout_from_row_overrides_default(self):
         from app import llm_translate
         r = Responder(replies=["ok"])
         tr = self._tr(backend_row(timeout_seconds=12), r)
-        asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        asyncio.run(tr("नमस्ते"))
         # the http layer must have RECEIVED the row's timeout, not the module default
         self.assertEqual(r._last_timeout, 12)
 
@@ -171,14 +172,14 @@ class LLMTranslatorTests(unittest.TestCase):
         from app import llm_translate
         r = Responder(replies=["ok"])
         tr = self._tr(backend_row(timeout_seconds=0), r)
-        asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        asyncio.run(tr("नमस्ते"))
         self.assertEqual(r._last_timeout, llm_translate.DEFAULT_TIMEOUT_SECONDS)
 
     def test_responder_records_timeout(self):
         from app import llm_translate
         r = Responder(replies=["ok"])
         tr = self._tr(backend_row(), r)
-        asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+        asyncio.run(tr("नमस्ते"))
         self.assertEqual(r._last_timeout, llm_translate.DEFAULT_TIMEOUT_SECONDS)
 
     def test_failure_raises_after_all_proxies(self):
@@ -188,7 +189,7 @@ class LLMTranslatorTests(unittest.TestCase):
                 raise ConnectionError("dead")
         tr = self._tr(backend_row(), Dead())
         with self.assertRaises(Exception):
-            asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+            asyncio.run(tr("नमस्ते"))
 
 
 if __name__ == "__main__":

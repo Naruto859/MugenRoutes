@@ -46,7 +46,7 @@ _NON_LATIN_LETTER_RE = re.compile(
     r"[\u0370-\u052f\u0590-\u08ff\u0900-\u109f\u1100-\u11ff"
     r"\u1200-\u137f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]"
 )
-_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]+(?:'[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]+)?")
+_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?")
 # High-signal Roman Hindi/Hinglish tokens. Ambiguous English words such as
 # "main", "to", "is", "us" are intentionally absent.
 _HINGLISH = {
@@ -66,16 +66,16 @@ _HINGLISH = {
 _NON_ENGLISH_LATIN = {
     # Spanish / Portuguese
     "por", "favor", "revisa", "esta", "este", "ruta", "gracias", "hola", "verifica",
-    "obrigado", "obrigada", "voce", "voc\u00ea", "nao", "n\u00e3o", "agora", "isso",
+    "obrigado", "obrigada", "voce", "você", "nao", "não", "agora", "isso",
     # French
-    "veuillez", "verifier", "v\u00e9rifier", "cette", "merci", "bonjour", "avec", "pour",
+    "veuillez", "verifier", "vérifier", "cette", "merci", "bonjour", "avec", "pour",
     # German
-    "bitte", "uberprufe", "\u00fcberpr\u00fcfe", "diese", "dieser", "danke", "nicht", "jetzt",
+    "bitte", "uberprufe", "überprüfe", "diese", "dieser", "danke", "nicht", "jetzt",
     # Italian
     "per", "favore", "controlla", "questo", "questa", "grazie", "ciao",
     # Indonesian / Malay / Turkish / Vietnamese (common signals)
-    "tolong", "periksa", "ini", "terima", "kasih", "l\u00fctfen", "kontrol", "eder", "misin",
-    "vui", "l\u00f2ng", "ki\u1ec3m", "tra", "n\u00e0y", "c\u1ea3m", "\u01a1n",
+    "tolong", "periksa", "ini", "terima", "kasih", "lütfen", "kontrol", "eder", "misin",
+    "vui", "lòng", "kiểm", "tra", "này", "cảm", "ơn",
 }
 
 _TECHNICAL_ENGLISH = {
@@ -302,7 +302,7 @@ def _chunks(text: str, limit: int = _CHUNK_CHAR_LIMIT) -> list[str]:
     out = []
     rest = text
     while len(rest) > limit:
-        cut = max(rest.rfind(mark, 0, limit) for mark in ("\n", ". ", "! ", "? ", "\u0964 "))
+        cut = max(rest.rfind(mark, 0, limit) for mark in ("\n", ". ", "! ", "? ", "। "))
         if cut < limit // 2:
             cut = rest.rfind(" ", 0, limit)
         if cut < limit // 2:
@@ -460,7 +460,7 @@ async def _translate_text_masked(text: str, translator: Translator) -> tuple[str
 
     An LLM cannot reorder words across a hole in the sentence: translating each
     fragment BETWEEN protected spans independently shatters grammar (measured:
-    "I need to fix a bug in auth.py"). Instead mask every protected
+    "Boss, I ``auth.py`` I need to fix a bug ..."). Instead mask every protected
     span as a placeholder, translate the ENTIRE remaining prose in one call so
     the model sees a whole coherent sentence, then restore the spans
     byte-for-byte.
@@ -1010,7 +1010,7 @@ async def translate_request_report(body_bytes: bytes, kind: str,
     async callable (an LLMTranslator). Entries are tried in order; the first
     backend that completes the whole translation wins. When one fails the
     next is tried; when every entry fails the report carries the error and
-    the ORIGINAL body \u2014 never a partially-translated hybrid.
+    the ORIGINAL body — never a partially-translated hybrid.
     """
     if backends is not None:
         collected_errors: list[str] = []

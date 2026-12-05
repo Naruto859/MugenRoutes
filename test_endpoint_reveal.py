@@ -20,17 +20,18 @@ import sys
 import tempfile
 import unittest
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 # ---- seed a throwaway DB and point app.db at it BEFORE importing app.main ----
 import sqlite3
 from app import db as _db
 
 _ADMIN_PW = "test-admin-pw-42"
-_GATEWAY_KEY = "sk-" + "gatewaykey-should-never-leak-0000000000000000"
-_EP12_KEY = "sk-" + "ep12-REAL-secret-key-51chars-000000000000000abcd"
-_EP7_KEY = "sk-" + "ep7-REAL-secret-key-different-1111111111111wxyz"
-_EP12_EXTRA = ["sk-" + "ep12-spare-AAAA1111", "sk-" + "ep12-spare-BBBB2222"]
+_GATEWAY_KEY = "sk-gatewaykey-should-never-leak-0000000000000000"
+_EP12_KEY = "sk-ep12-REAL-secret-key-51chars-000000000000000abcd"
+_EP7_KEY = "sk-ep7-REAL-secret-key-different-1111111111111wxyz"
+_EP12_EXTRA = ["sk-ep12-spare-AAAA1111", "sk-ep12-spare-BBBB2222"]
 
 _tmpdir = tempfile.mkdtemp(prefix="gw-reveal-test-")
 _tmp_db = os.path.join(_tmpdir, "data.db")
@@ -42,14 +43,14 @@ def _seed():
     _db._init(con)
     con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('admin_password',?)", (_ADMIN_PW,))
     con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('gateway_key',?)", (_GATEWAY_KEY,))
-    # two endpoints with distinct test keys; ep12 also has spare keys
+    # two endpoints with distinct real keys; ep12 also has spare keys
     con.execute(
         "INSERT INTO endpoints(id,url,api_mode,api_key,extra_keys,priority,is_primary,name) "
         "VALUES(12,'https://agentrouter.org','anthropic_messages',?,?,1,1,'agentrouter')",
         (_EP12_KEY, json.dumps(_EP12_EXTRA)))
     con.execute(
         "INSERT INTO endpoints(id,url,api_mode,api_key,extra_keys,priority,is_primary,name) "
-        "VALUES(7,'https://backup.example','anthropic_messages',?,'[]',2,0,'backup')",
+        "VALUES(7,'https://gorouter.example','anthropic_messages',?,'[]',2,0,'gorouter')",
         (_EP7_KEY,))
     con.commit()
     con.close()

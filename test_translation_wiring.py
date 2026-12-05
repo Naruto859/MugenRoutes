@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""T4: forwarder wiring \u2014 translation_config -> ordered backend chain (2026-09-14).
+"""T4: forwarder wiring — translation_config -> ordered backend chain (2026-09-14).
 
 Contract:
 - Endpoint WITHOUT translation_config (legacy): Google-only, byte-for-byte
-  the old call \u2014 no behavior change for anything already deployed.
+  the old call — no behavior change for anything already deployed.
 - Endpoint WITH translation_config: backends resolved in the user's drag
   order; "google" = builtin, numeric id = translation_endpoints row ->
-  LLMTranslator; missing/disabled id = SKIPPED (not fatal \u2014 the rest still
+  LLMTranslator; missing/disabled id = SKIPPED (not fatal — the rest still
   try); chain passed to translate_request_report(backends=[...]).
 """
 import asyncio, json, sys, unittest
 from unittest.mock import patch
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 from app import forwarder as F
 
@@ -29,7 +30,7 @@ def tgt_with(config, proxies='[]', priority='[]'):
 
 class WiringTests(unittest.TestCase):
     def test_legacy_no_config_calls_google_exactly_as_before(self):
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         tgt = tgt_with("")  # legacy: empty config
         with patch.object(F.language_translate, "translate_request_report") as tr:
             tr.side_effect = lambda *a, **k: F.language_translate.TranslationReport(body, True)
@@ -40,7 +41,7 @@ class WiringTests(unittest.TestCase):
         self.assertIsNone(kwargs.get("backends"))
 
     def test_config_resolves_chain_in_drag_order(self):
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         tgt = tgt_with(json.dumps(["3", "google", "5"]))
         fake_rows = {
             3: {"id": 3, "name": "DS", "kind": "llm", "url": "https://a/v1",
@@ -69,7 +70,7 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(backends[2].name, "GLM")
 
     def test_missing_or_disabled_backend_ids_skipped(self):
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         tgt = tgt_with(json.dumps(["999", "google"]))
         with patch.object(F.db, "get_translation_endpoint",
                           return_value=None), \
@@ -80,7 +81,7 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(kwargs["backends"], ["google"])  # dead id skipped, not fatal
 
     def test_disabled_row_skipped(self):
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         tgt = tgt_with(json.dumps(["3", "google"]))
         row = {"id": 3, "name": "DS", "kind": "llm", "url": "https://a",
                "api_key": "k", "model": "m", "api_mode": "chat_completions",

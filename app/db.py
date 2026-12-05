@@ -5,6 +5,7 @@ gitignored \u2014 never in source or memory.
 """
 import os
 import math
+import hashlib
 import secrets
 import json
 import re
@@ -33,7 +34,7 @@ _RECOVERABLE_WEBSHARE_SQL = ("status IN ('unknown','unhealthy') OR "
                             "(status='banned' AND (note='waf' OR note LIKE 'WAF challenge (HTTP %'))")
 
 DEFAULT_SETTINGS = {
-    "github_fetcher_enabled": "0",
+    "github_fetcher_enabled": "1",
     "fx_nonstream_keepalive": "1",
     "endpoint": "https://agentrouter.org",       # upstream base; request path is appended
     "gateway_key": "",                            # key clients must present to THIS gateway
@@ -111,7 +112,12 @@ DEFAULT_SETTINGS = {
     "keepalive_idle": "15",                       # seconds idle before first probe
     "keepalive_intvl": "3",                       # seconds between probes
     "keepalive_cnt": "200",                       # probe count (idle + intvl*cnt = total coverage)
-    # Failure classification switches are read on each request.
+    # --- routing-fix toggles (Ciel, 2026-09-02) ---------------------------------
+    # Boss's requirement: "mujhe har cheez ka toggle chahiye, dynamic hona
+    # chahiye". Each fix below changed how a failure is CLASSIFIED, so each one
+    # gets its own switch  -  default ON (the measured-correct behaviour), set to
+    # "0" to fall back to the old behaviour without editing or redeploying code.
+    # Read live per request, so a toggle takes effect with no restart.
     "fx_status_over_contenttype": "1",             # trust the HTTP status when an upstream
                                                    # returns 400 with content-type
                                                    # text/event-stream (new-api does this).
@@ -153,15 +159,28 @@ DEFAULT_SETTINGS = {
     "fx_reject_empty_2xx": "1",
     # When the SAME stream verdict (incomplete/truncated/empty-stream) repeats on
     # N DIFFERENT exit IPs for one endpoint, stop calling it a proxy fault and move
-    # to the next provider. Set fx_stream_fault_is_endpoint to 0 to keep trying
-    # configured proxies until the retry budget is exhausted.
+    # to the next provider. Measured 2026-09-04: justwoker cut its 200-streams on
+    # all 4 of its proxies, then gorouter did the same on all 4  -  8 attempts and
+    # ~300s before the third provider was even tried, and the client only ever saw
+    # the LAST provider's 403. 0 = off (old behaviour, burn every proxy).
     "fx_stream_fault_is_endpoint": "1",
     "stream_fault_threshold": "2",
-    # Adapt requests and responses when client and endpoint dialects differ.
+    # Translate the request/response between OpenAI's chat-completions shape and
+    # Anthropic's messages shape when the client and the endpoint speak different
+    # dialects. Before this, `_target_url` rewrote the PATH and `_target_headers`
+    # swapped the AUTH, but the BODY went upstream verbatim  -  so a mismatched
+    # endpoint could only ever answer 400, and the request looked like a routing
+    # failure. It also unlocks a route that is reachable when the other is not:
+    # measured 2026-09-05, api.justwoker.icu answers /v1/messages 200 in 1.4s
+    # while its /v1/chat/completions is Cloudflare-blocked (403 direct, 0 of 3
+    # free proxies, scrape.do ROTATION_FAILED). 0 = old verbatim behaviour.
     "fx_translate_format": "1",
     # 1 = upstream streaming SSE; 0 = non-streaming assembly
     "fx_upstream_streaming": "1",
-    # Transliterate Devanagari to Latin text on supported routing paths.
+    # Translate non-English natural-language fields to English before calling THIS
+    # endpoint. OFF globally by default: explicitly enable it only for providers
+    # whose language gate rejects non-English input. Tool ids, arguments, URLs,
+    # code and JSON remain byte-exact.
     "fx_translate_language": "0",
 }
 
@@ -193,6 +212,7 @@ CREATE TABLE endpoints_new (
     key_revision INTEGER NOT NULL DEFAULT 0,
     fx_flags TEXT DEFAULT '',
     fx_upstream_streaming INTEGER DEFAULT 1,
+    forward_sampling INTEGER,
     strip_cross_resource_responses_ids INTEGER NOT NULL DEFAULT 1,
     daily_key_reset_ist TEXT NOT NULL DEFAULT '00:00',
     translation_config TEXT DEFAULT ''
@@ -443,15 +463,35 @@ def _init(c):
     if "key_revision" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN key_revision INTEGER NOT NULL DEFAULT 0")
     if "fx_flags" not in ecols:
-        # Per-endpoint failure diagnosis overrides as a JSON object.
-        # An empty value inherits the global defaults.
+        # Per-endpoint failure-diagnosis overrides as a JSON object, e.g.
+        # {"fx_size_refusal_stop": "0"}. Boss's point (2026-09-02): these describe
+        # how a PARTICULAR provider's failures should be read, so they belong to
+        # the endpoint, not to the global proxy settings. A premium/official
+        # endpoint wants fewer restrictions than a free relay. Empty = inherit
+        # Empty = inherit every rule from the global settings row.
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_flags TEXT DEFAULT ''")
     if "fx_upstream_streaming" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_upstream_streaming INTEGER DEFAULT 1")
+    if "forward_sampling" not in ecols:
+        # Per-endpoint switch for temperature/top_p (Boss, 2026-11-30):
+        #   1 = forward the knobs untouched, 0 = always strip, NULL = model-based
+        #   default (gpt-6.x-astra / gpt-6.x-sol / o-series strip, rest forward).
+        # Endpoints already pinned to a sampling-hostile model are seeded to 0 so
+        # the existing safe behaviour survives the migration; everything else stays
+        # NULL and therefore keeps behaving exactly as it did before.
+        c.execute("ALTER TABLE endpoints ADD COLUMN forward_sampling INTEGER")
+        c.execute("UPDATE endpoints SET forward_sampling=0 "
+                  "WHERE lower(COALESCE(model_override,'')) LIKE '%astra%' "
+                  "OR lower(COALESCE(model_override,'')) LIKE '%-sol%'")
 
     _drop_endpoint_url_unique(c)
 
-    # The rebuild copies shared columns. Add missing columns after it completes.
+    # The rebuild above recreates `endpoints` from _ENDPOINTS_DDL and copies only the
+    # columns both versions share, so a column added by ALTER *before* the rebuild is
+    # dropped again on the way through. Measured 2026-09-02 on the staging gateway:
+    # fx_flags was ALTERed in, then silently lost, and every per-endpoint toggle
+    # override became impossible to save while the UI happily displayed them.
+    # Re-assert after the rebuild; ALTER is a no-op when the column already exists.
     ecols = [r[1] for r in c.execute("PRAGMA table_info(endpoints)").fetchall()]
     if "fx_flags" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_flags TEXT DEFAULT ''")
@@ -461,6 +501,8 @@ def _init(c):
         c.execute("ALTER TABLE endpoints ADD COLUMN strip_cross_resource_responses_ids INTEGER NOT NULL DEFAULT 1")
     if "daily_key_reset_ist" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN daily_key_reset_ist TEXT NOT NULL DEFAULT '00:00'")
+    if "forward_sampling" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN forward_sampling INTEGER")
     c.executescript("""
         CREATE TABLE IF NOT EXISTS endpoint_key_state (
             endpoint_id INTEGER PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
@@ -1109,14 +1151,59 @@ def record_endpoint_exit(eid, key_hash, exit_ip, provider_scope, *, key_revision
                    key_revision, eid, key_revision))
 
 
+def _key_hash(value):
+    """Same fingerprint webshare.key_fingerprint() uses (sha256 hex). Kept local
+    because webshare imports db, so db cannot import webshare."""
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
+
+
+def _clear_key_cooldown(c, eid, key_hash):
+    """Drop ONE key's exhaustion mark for this endpoint."""
+    c.execute("DELETE FROM endpoint_key_exhaustion WHERE endpoint_id=? AND key_hash=?",
+              (eid, key_hash))
+
+
+def _point_active_at_primary(c, eid):
+    """Make the endpoint's PRIMARY key the one the next request spends.
+
+    The active key is sticky on purpose (a healthy key keeps serving), but that
+    stickiness is poison once the operator replaces the key itself. Measured on
+    the live DB before this fix: primary hash 0f1ada..., active hash cc94ec...
+    which was extra key #9, and no exhaustion rows at all - so nothing ever moved
+    the pointer. The gateway kept spending that spare whose balance was gone while
+    the freshly funded $25 primary key was never tried, and the Chat modal kept
+    answering "This endpoint is out of credit" no matter how often the key was
+    saved, promoted or reset.
+
+    Pointing the pointer (rather than deleting it) keeps selection stable across a
+    stale key list, because selection resolves keys by hash.
+    """
+    row = c.execute("SELECT api_key FROM endpoints WHERE id=?", (eid,)).fetchone()
+    primary = (row[0] if row else "") or ""
+    if not primary:
+        setting = c.execute("SELECT value FROM settings WHERE key='gateway_key'").fetchone()
+        primary = (setting[0] if setting else "") or ""
+    if primary:
+        c.execute("INSERT INTO endpoint_key_state(endpoint_id,active_hash) VALUES (?,?) "
+                  "ON CONFLICT(endpoint_id) DO UPDATE SET active_hash=excluded.active_hash, "
+                  "routed_hash='',exit_ip='',provider_scope=''", (eid, _key_hash(primary)))
+    else:
+        c.execute("DELETE FROM endpoint_key_state WHERE endpoint_id=?", (eid,))
+
+
 def reset_endpoint_keys(eid, key_hash=None, *, key_revision=None):
     with _lock, conn() as c:
         c.execute("BEGIN IMMEDIATE")
         _check_key_revision(c, eid, key_revision)
         if key_hash is None:
             c.execute("DELETE FROM endpoint_key_exhaustion WHERE endpoint_id=?", (eid,))
+            _point_active_at_primary(c, eid)
         else:
-            c.execute("DELETE FROM endpoint_key_exhaustion WHERE endpoint_id=? AND key_hash=?", (eid, key_hash))
+            _clear_key_cooldown(c, eid, key_hash)
+            active = c.execute("SELECT active_hash FROM endpoint_key_state WHERE endpoint_id=?",
+                               (eid,)).fetchone()
+            if active and active[0] == key_hash:
+                _point_active_at_primary(c, eid)
         c.execute("UPDATE endpoints SET key_revision=key_revision+1 WHERE id=?", (eid,))
         _invalidate_key_outcomes(c, eid, key_hash)
 
@@ -1153,6 +1240,10 @@ def promote_endpoint_key(eid, index, *, key_revision=None):
         c.execute("UPDATE endpoints SET api_key=?,extra_keys=?,key_revision=key_revision+1 WHERE id=?",
                   (primary, json.dumps(extra), eid))
         _invalidate_key_outcomes(c, eid)
+        # The promoted key is the one to spend from now on: clear the cooldown it
+        # may carry and move the active pointer onto it.
+        _clear_key_cooldown(c, eid, _key_hash(primary))
+        _point_active_at_primary(c, eid)
         return True
 
 
@@ -1189,10 +1280,14 @@ def add_endpoint(url, api_mode="anthropic_messages", api_key="", model_override=
         count = c.execute("SELECT COUNT(*) FROM endpoints").fetchone()[0]
         is_primary = 1 if count == 0 else 0
         nxt = c.execute("SELECT COALESCE(MAX(priority),0)+1 FROM endpoints").fetchone()[0]
+        # Model-aware default for the sampling switch: an endpoint added for a model
+        # that rejects temperature/top_p starts OFF, everything else starts ON.
+        low = (model_override or "").lower()
+        forward_sampling = 0 if ("astra" in low or "-sol" in low) else 1
         cur = c.execute(
-            "INSERT INTO endpoints(url, api_mode, api_key, model_override, priority, is_primary, name) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (url, api_mode, api_key, model_override, nxt, is_primary, name or ""))
+            "INSERT INTO endpoints(url, api_mode, api_key, model_override, priority, is_primary, name, forward_sampling) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (url, api_mode, api_key, model_override, nxt, is_primary, name or "", forward_sampling))
         c.commit()
         return (1 if cur.rowcount else 0), cur.lastrowid
 
@@ -1211,13 +1306,22 @@ def _check_key_revision(c, eid, expected):
 def update_endpoint(eid, *, key_revision=None, **fields):
     allowed_ENDPOINT_COLS = {"url", "api_mode", "api_key", "enabled", "priority", "status", "note", "is_primary", "name", "model_override", "failover_trigger_keywords", "endpoint_failover_keywords", "scrape_do_token", "custom_proxies", "proxy_priority", "proxy_fallback", "extra_keys", "key_failover_keywords", "fx_flags", "fx_upstream_streaming", "translation_config"}
     allowed_ENDPOINT_COLS.update({"use_webshare_proxy", "webshare_auto_switch_on_key_change", "webshare_api_key",
-                                  "strip_cross_resource_responses_ids", "daily_key_reset_ist"})
+                                  "strip_cross_resource_responses_ids", "daily_key_reset_ist",
+                                  "forward_sampling"})
     fields = {k: v for k, v in fields.items() if k in allowed_ENDPOINT_COLS}
     for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change", "strip_cross_resource_responses_ids"):
         if field in fields:
             if fields[field] not in (True, False, 0, 1, "0", "1"):
                 raise ValueError(f"{field} must be boolean or 0/1")
             fields[field] = int(fields[field])
+    if "forward_sampling" in fields:
+        value = fields["forward_sampling"]
+        if value is None or value == "":
+            fields["forward_sampling"] = None
+        elif value in (True, False, 0, 1, "0", "1"):
+            fields["forward_sampling"] = int(value)
+        else:
+            raise ValueError("forward_sampling must be 0, 1 or null")
     if "daily_key_reset_ist" in fields and (not isinstance(fields["daily_key_reset_ist"], str)
             or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", fields["daily_key_reset_ist"])):
         raise ValueError("Daily key reset time must be HH:MM IST")
@@ -1234,6 +1338,14 @@ def update_endpoint(eid, *, key_revision=None, **fields):
         c.execute(f"UPDATE endpoints SET {cols} WHERE id=?", list(fields.values()) + [eid])
         if "key_revision" in fields:
             _invalidate_key_outcomes(c, eid)
+        if "api_key" in fields:
+            # The PRIMARY secret itself was replaced: clear whatever cooldown that
+            # key carried and spend it next. Without this the sticky active key
+            # kept serving, so a newly funded primary was never used and the
+            # endpoint answered "out of credit" forever. A spare-only edit
+            # deliberately leaves the running key selection untouched.
+            _clear_key_cooldown(c, eid, _key_hash(fields["api_key"]))
+            _point_active_at_primary(c, eid)
 
 
 def delete_endpoint(eid):

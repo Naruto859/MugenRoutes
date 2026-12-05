@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Test translation backend ordering, failover, and error reporting."""
+"""T3: ordered backend chain in translate_request_report (2026-09-14).
+
+Boss's requirement: backends are tried in the USER's drag order (Google can
+be anywhere in the list). First backend fails -> next. All fail -> error
+(fail-closed, request blocked — never forward untranslated).
+"""
 import asyncio, json, sys, unittest
 from unittest.mock import patch
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 from app import language_translate as LT
 
 
 HINDI_BODY = json.dumps({
     "model": "m",
-    "messages": [{"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e, \u092f\u0939 \u090f\u0915 \u092a\u0930\u0940\u0915\u094d\u0937\u0923 \u0939\u0948"}],
+    "messages": [{"role": "user", "content": "नमस्ते दुनिया, यह एक परीक्षण है"}],
 }).encode()
 
 
@@ -23,7 +29,7 @@ class ChainTests(unittest.TestCase):
         rep = asyncio.run(LT.translate_request_report(
             HINDI_BODY, "openai", backends=[good]))
         self.assertTrue(rep.changed)
-        self.assertEqual(calls, ["\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e, \u092f\u0939 \u090f\u0915 \u092a\u0930\u0940\u0915\u094d\u0937\u0923 \u0939\u0948"])
+        self.assertEqual(calls, ["नमस्ते दुनिया, यह एक परीक्षण है"])
 
     def test_first_fails_second_translates(self):
         async def bad(text):

@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Test storage for translation backends and per-endpoint backend ordering."""
+"""T1: translation_endpoints table + endpoints.translation_config column + CRUD.
+
+Boss requirement 2026-09-14: custom LLM translation backends, orderable per
+endpoint (drag), Google as one backend among them. This is the DB layer.
+"""
 import json, os, sqlite3, sys, tempfile, unittest
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 
 def fresh_db():
-    """Point the loaded database module at a temporary directory."""
+    """Point app.db at a scratch DATA_DIR via monkeypatching module globals.
+
+    DATA_DIR/DB_PATH are computed from __file__ at import time (BASE = repo
+    root), so setting an env var does nothing — patch the globals directly,
+    like the gateway's own sandbox tests do.
+    """
     tmp = tempfile.mkdtemp(prefix="txdb_")
     import importlib
     import app.db as db
@@ -72,7 +82,7 @@ class TranslationEndpointsDBTests(unittest.TestCase):
         # endpoints added the old way must still work and default to no config
         self.db.add_endpoint("https://upstream.example", name="E1")
         row = self.db.conn().execute("SELECT translation_config FROM endpoints WHERE name='E1'").fetchone()
-        # default: NULL or ''  -  NOT 'google'; absence means legacy Google-only path
+        # default: NULL or '' — NOT 'google'; absence means legacy Google-only path
         self.assertTrue(row[0] in (None, ""))
 
 

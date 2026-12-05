@@ -10,7 +10,7 @@
 set -e
 cd "$(dirname "$0")"
 
-echo "[start] seeding DB from environment..."
+echo "[start] seeding DB from environment…"
 python3 seed.py
 
 PORT="${PORT:-8787}"

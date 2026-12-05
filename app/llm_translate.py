@@ -1,6 +1,7 @@
-"""Custom LLM translation backends.
+"""Custom LLM translation backends (2026-09-14).
 
-Configure each endpoint's URL, key, model ID, and wire format (Anthropic Messages or OpenAI Chat
+Boss's requirement: translation via any LLM endpoint the user adds — URL,
+key, model id, and wire format (Anthropic Messages or OpenAI Chat
 Completions) are all per-backend settings, orderable against the built-in
 Google backend, with per-backend proxy config, RPM pacing and a dynamic
 max_output_tokens.
@@ -19,10 +20,11 @@ from typing import Awaitable, Callable
 
 import httpx
 
-# Request a direct translation and preserve protocol content.
+# The exact-paste prompt Boss asked for: any AI must return ONLY the
+# translated text, nothing added, nothing explained.
 DEFAULT_SYSTEM_PROMPT = (
     "You are a translation engine. Translate the user's text to English. "
-    "Return ONLY the translation, exactly and completely \u2014 no preamble, no "
+    "Return ONLY the translation, exactly and completely — no preamble, no "
     "explanation, no quotes, no notes. Preserve meaning, tone and formatting. "
     "Keep code, URLs, JSON, numbers, identifiers and technical terms exactly "
     "as they appear."
@@ -34,7 +36,8 @@ _CHARS_PER_TOKEN = 2.8
 _AUTO_MULTIPLIER = 1.5
 _AUTO_BUFFER_TOKENS = 256
 
-# The default applies when a backend leaves timeout_seconds unset or sets it to zero.
+# Per-backend request timeout is CONFIGURABLE (Boss 2026-09-14: "hardcoded mat
+# rakho") — stored per backend row in `timeout_seconds`, 0/absent = this default.
 DEFAULT_TIMEOUT_SECONDS = 120.0
 
 
@@ -122,7 +125,7 @@ class LLMTranslator:
         # tokens are sent to external LLMs that could drop or corrupt them.
         self.whole_text_masking = False
         self.max_output_tokens = max(0, int(self.row.get("max_output_tokens") or 0))
-        # Zero selects the default timeout.
+        # Per-backend request timeout (Boss 2026-09-14: customizable, 0 = default)
         self.timeout_seconds = float(self.row.get("timeout_seconds") or 0) or DEFAULT_TIMEOUT_SECONDS
         self._bucket = _RPMBucket(self.row.get("rpm") or 0)
         self._http_call = http_call

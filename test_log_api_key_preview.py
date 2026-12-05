@@ -11,8 +11,8 @@ from app.stream_guard import SSEMonitor, UpstreamStreamError
 
 
 @pytest.mark.parametrize("key,expected", [
-    ("sk-" + "AbCdEf987654321", "AbCdEf..."),
-    ("SK-" + "XyZ123remaining", "XyZ123..."),
+    ("sk-AbCdEf987654321", "AbCdEf..."),
+    ("SK-XyZ123remaining", "XyZ123..."),
     ("mykey123456789", "mykey1..."),
     ("sk-123456", "123456..."),
     ("sk-12345", ""),
@@ -166,7 +166,7 @@ def test_nonstream_preserves_delayed_error_status(database, monkeypatch):
     ("openai_responses", "/v1/responses", False, 500),
 ])
 def test_rotation_attributes_each_attempt(database, monkeypatch, mode, route, stream, refusal_status):
-    first = "sk-" + "FirSt1-opaque-fixture"
+    first = "sk-FirSt1-opaque-fixture"
     second = "SecOnd-unit-fixture"
     _, eid = db.add_endpoint("https://upstream.invalid/v1", api_mode=mode, api_key=first)
     db.update_endpoint(eid, extra_keys=json.dumps([second]), fx_upstream_streaming=0,
@@ -214,7 +214,7 @@ def test_rotation_attributes_each_attempt(database, monkeypatch, mode, route, st
 @pytest.mark.parametrize("upstream_status,expected", [(200, "Count1..."), (405, "")])
 def test_count_uses_preview_only_for_upstream_result(database, monkeypatch, upstream_status, expected):
     _, eid = db.add_endpoint("https://upstream.invalid", api_mode="openai_responses",
-                             api_key="sk-" + "Count1-opaque-fixture")
+                             api_key="sk-Count1-opaque-fixture")
     db.update_endpoint(eid, proxy_fallback=0, proxy_priority='["direct"]')
     monkeypatch.setattr(forwarder, "_build_client", lambda *args: httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(upstream_status, json={"input_tokens": 5}))))

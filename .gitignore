@@ -1,4 +1,4 @@
-# secrets & local state  -  never commit
+# secrets & local state — never commit
 data.db
 data.db-*
 .bak/
@@ -15,21 +15,8 @@ data/
 # the sandbox symlinks `data` at the DB dir; match the symlink itself, not just a dir
 data
 
-# Local credentials and runtime state
-*proxies*.txt
-auth_proxies.txt
-all_proxies.txt
-.env*
-*.db
-*.db-*
-*.sqlite*
-scratch/
-*.bundle
-*.bak*
-__pycache__/
-.pytest_cache/
-
-# never ship local backups, DB copies or credential material
+# secret hygiene: never let local backups, DB copies, scratch notes or
+# credential material reach the remote in the first place
 *.bak
 *.bak-*
 *.bak[0-9]*
@@ -45,3 +32,4 @@ secrets/
 *.pem
 *.key
 credentials*
+

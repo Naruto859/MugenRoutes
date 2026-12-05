@@ -8,7 +8,7 @@ import unicodedata
 import unittest
 from unittest.mock import patch
 
-
+sys.path.insert(0, "/root/gw-preview/repo")
 from app import language_translate as L
 
 
@@ -23,18 +23,18 @@ class FakeTranslator:
 
 class DetectionTests(unittest.TestCase):
     def test_detects_devanagari(self):
-        self.assertTrue(L.needs_translation("AgentRouter \u0938\u093f\u0930\u094d\u092b Hindi \u0930\u094b\u0915\u0924\u093e \u0939\u0948"))
+        self.assertTrue(L.needs_translation("AgentRouter सिर्फ Hindi रोकता है"))
 
     def test_detects_roman_hinglish(self):
         self.assertTrue(L.needs_translation("kal mujhe result bata dena"))
 
     def test_detects_multiple_non_english_scripts(self):
         samples = [
-            "\u8bf7\u68c0\u67e5\u8fd9\u4e2a\u8def\u7531",       # Chinese
-            "\u3053\u306e\u30eb\u30fc\u30c8\u3092\u78ba\u8a8d\u3057\u3066",  # Japanese
-            "\u062a\u062d\u0642\u0642 \u0645\u0646 \u0647\u0630\u0627 \u0627\u0644\u0645\u0633\u0627\u0631",    # Arabic
-            "\u098f\u0987 \u09b0\u09c1\u099f\u099f\u09bf \u09aa\u09b0\u09c0\u0995\u09cd\u09b7\u09be \u0995\u09b0\u09c1\u09a8", # Bengali
-            "\u041f\u0440\u043e\u0432\u0435\u0440\u044c \u044d\u0442\u043e\u0442 \u043c\u0430\u0440\u0448\u0440\u0443\u0442",  # Russian
+            "请检查这个路由",       # Chinese
+            "このルートを確認して",  # Japanese
+            "تحقق من هذا المسار",    # Arabic
+            "এই রুটটি পরীক্ষা করুন", # Bengali
+            "Проверь этот маршрут",  # Russian
         ]
         for text in samples:
             with self.subTest(text=text):
@@ -43,15 +43,15 @@ class DetectionTests(unittest.TestCase):
     def test_detects_latin_script_non_english(self):
         samples = [
             "Por favor revisa esta ruta",       # Spanish
-            "Veuillez v\u00e9rifier cette route",    # French
-            "Bitte \u00fcberpr\u00fcfe diese Route",      # German
+            "Veuillez vérifier cette route",    # French
+            "Bitte überprüfe diese Route",      # German
         ]
         for text in samples:
             with self.subTest(text=text):
                 self.assertTrue(L.needs_translation(text))
 
     def test_preserves_detected_source_language_instruction(self):
-        body = {"messages": [{"role": "user", "content": "\u8bf7\u68c0\u67e5\u8fd9\u4e2a\u8def\u7531"}]}
+        body = {"messages": [{"role": "user", "content": "请检查这个路由"}]}
         async def fake_details(parts, proxy_urls=None, source_languages=None):
             if source_languages:
                 return [(part, language) for part, language in
@@ -70,9 +70,9 @@ class DetectionTests(unittest.TestCase):
 
     def test_response_instruction_names_latest_user_language(self):
         body = {"messages": [
-            {"role": "user", "content": "\u092a\u0939\u0932\u0947 \u0935\u093e\u0932\u093e \u0938\u0902\u0926\u0947\u0936"},
-            {"role": "assistant", "content": "\u0920\u0940\u0915 \u0939\u0948"},
-            {"role": "user", "content": "\u8bf7\u68c0\u67e5\u8fd9\u4e2a\u8def\u7531"},
+            {"role": "user", "content": "पहले वाला संदेश"},
+            {"role": "assistant", "content": "ठीक है"},
+            {"role": "user", "content": "请检查这个路由"},
         ]}
         async def fake_details(parts, proxy_urls=None, source_languages=None):
             if source_languages:
@@ -88,15 +88,15 @@ class DetectionTests(unittest.TestCase):
 
     def test_latest_english_user_gets_english_response_instruction(self):
         body = {"messages": [
-            {"role": "user", "content": "\u092a\u0939\u0932\u0947 \u0935\u093e\u0932\u093e \u0938\u0902\u0926\u0947\u0936"},
-            {"role": "assistant", "content": "\u0920\u0940\u0915 \u0939\u0948"},
+            {"role": "user", "content": "पहले वाला संदेश"},
+            {"role": "assistant", "content": "ठीक है"},
             {"role": "user", "content": "Now explain the result clearly in English."},
         ]}
         async def fake_details(parts, proxy_urls=None, source_languages=None):
             if source_languages:
                 return [(part, language) for part, language in
                         zip(parts, source_languages)]
-            self.assertEqual(parts, ["\u092a\u0939\u0932\u0947 \u0935\u093e\u0932\u093e \u0938\u0902\u0926\u0947\u0936", "\u0920\u0940\u0915 \u0939\u0948",
+            self.assertEqual(parts, ["पहले वाला संदेश", "ठीक है",
                                      "Now explain the result clearly in English."])
             return [("English", "hi"), ("English", "hi"),
                     (parts[2], "en")]
@@ -110,14 +110,14 @@ class DetectionTests(unittest.TestCase):
     def test_latest_user_language_is_not_overridden_by_later_tool_schema(self):
         body = {
             "messages": [{"role": "user", "content": "Gracias"}],
-            "tools": [{"name": "check", "description": "\u092e\u093e\u0930\u094d\u0917 \u091c\u093e\u0902\u091a\u0947\u0902"}],
+            "tools": [{"name": "check", "description": "मार्ग जांचें"}],
         }
 
         async def fake_details(parts, proxy_urls=None, source_languages=None):
             if source_languages:
                 return [(part, language) for part, language in
                         zip(parts, source_languages)]
-            self.assertEqual(parts, ["Gracias", "\u092e\u093e\u0930\u094d\u0917 \u091c\u093e\u0902\u091a\u0947\u0902"])
+            self.assertEqual(parts, ["Gracias", "मार्ग जांचें"])
             return [("Thank you", "es"), ("Check route", "hi")]
 
         with patch.object(L, "_google_translate_details_batch", side_effect=fake_details):
@@ -128,7 +128,7 @@ class DetectionTests(unittest.TestCase):
 
     def test_openai_response_language_update_preserves_system_prompt(self):
         body = {"messages": [
-            {"role": "system", "content": "\u0906\u092a \u0938\u0939\u093e\u092f\u0915 \u0939\u0948\u0902"},
+            {"role": "system", "content": "आप सहायक हैं"},
             {"role": "user", "content": "Gracias"},
         ]}
 
@@ -136,7 +136,7 @@ class DetectionTests(unittest.TestCase):
             if source_languages:
                 return [(part, language) for part, language in
                         zip(parts, source_languages)]
-            self.assertEqual(parts, ["\u0906\u092a \u0938\u0939\u093e\u092f\u0915 \u0939\u0948\u0902", "Gracias"])
+            self.assertEqual(parts, ["आप सहायक हैं", "Gracias"])
             return [("You are an assistant", "hi"), ("Thank you", "es")]
 
         with patch.object(L, "_google_translate_details_batch", side_effect=fake_details):
@@ -207,7 +207,7 @@ class DetectionTests(unittest.TestCase):
             def raise_for_status(self):
                 return None
             def json(self):
-                return [[['Hello', '\u4f60\u597d', None, None]], None, 'zh-CN']
+                return [[['Hello', '你好', None, None]], None, 'zh-CN']
 
         class FakeClient:
             async def __aenter__(self):
@@ -218,19 +218,19 @@ class DetectionTests(unittest.TestCase):
                 return FakeResponse()
 
         with patch.object(L.httpx, 'AsyncClient', return_value=FakeClient()):
-            details = asyncio.run(L._google_translate_details_batch(['\u4f60\u597d']))
+            details = asyncio.run(L._google_translate_details_batch(['你好']))
         self.assertEqual(details, [('Hello', 'zh')])
 
     def test_responses_string_input_instructions_and_tool_output_translate(self):
         raw = json.dumps({
             "model": "x",
-            "instructions": "\u0915\u0920\u094b\u0930 \u0928\u093f\u092f\u092e \u092e\u093e\u0928\u094b",
+            "instructions": "कठोर नियम मानो",
             "input": [
-                {"role": "user", "content": [{"type": "input_text", "text": "\u0928\u092e\u0938\u094d\u0924\u0947"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "नमस्ते"}]},
                 {"type": "function_call", "call_id": "call_exact", "name": "terminal",
-                 "arguments": '{"command":"echo \u0928\u092e\u0938\u094d\u0924\u0947"}'},
+                 "arguments": '{"command":"echo नमस्ते"}'},
                 {"type": "function_call_output", "call_id": "call_exact",
-                 "output": "\u0915\u093e\u092e \u092a\u0942\u0930\u093e \u0939\u0941\u0906"},
+                 "output": "काम पूरा हुआ"},
             ],
         }, ensure_ascii=False).encode()
         seen = []
@@ -244,17 +244,17 @@ class DetectionTests(unittest.TestCase):
         self.assertTrue(report.changed)
         self.assertEqual(report.error, "")
         out = json.loads(report.body)
-        self.assertTrue(out["instructions"].startswith("EN<\u0915\u0920\u094b\u0930 \u0928\u093f\u092f\u092e \u092e\u093e\u0928\u094b>"))
-        self.assertEqual(out["input"][0]["content"][0]["text"], "EN<\u0928\u092e\u0938\u094d\u0924\u0947>")
+        self.assertTrue(out["instructions"].startswith("EN<कठोर नियम मानो>"))
+        self.assertEqual(out["input"][0]["content"][0]["text"], "EN<नमस्ते>")
         self.assertEqual(out["input"][1]["call_id"], "call_exact")
-        self.assertEqual(out["input"][1]["arguments"], '{"command":"echo \u0928\u092e\u0938\u094d\u0924\u0947"}')
+        self.assertEqual(out["input"][1]["arguments"], '{"command":"echo नमस्ते"}')
         self.assertEqual(out["input"][2]["call_id"], "call_exact")
-        self.assertEqual(out["input"][2]["output"], "EN<\u0915\u093e\u092e \u092a\u0942\u0930\u093e \u0939\u0941\u0906>")
-        self.assertIn("\u0915\u0920\u094b\u0930 \u0928\u093f\u092f\u092e \u092e\u093e\u0928\u094b", seen)
-        self.assertIn("\u0915\u093e\u092e \u092a\u0942\u0930\u093e \u0939\u0941\u0906", seen)
+        self.assertEqual(out["input"][2]["output"], "EN<काम पूरा हुआ>")
+        self.assertIn("कठोर नियम मानो", seen)
+        self.assertIn("काम पूरा हुआ", seen)
 
     def test_responses_top_level_string_input_translates(self):
-        raw = json.dumps({"model": "x", "input": "\u0928\u092e\u0938\u094d\u0924\u0947"},
+        raw = json.dumps({"model": "x", "input": "नमस्ते"},
                          ensure_ascii=False).encode()
 
         async def translator(text):
@@ -267,7 +267,7 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(json.loads(report.body)["input"], "Hello")
 
     def test_invalid_source_metadata_type_or_code_fails_atomically(self):
-        source = "Bitte pr\u00fcfe diese Route"
+        source = "Bitte prüfe diese Route"
         raw = json.dumps({"messages": [
             {"role": "user", "content": source},
         ]}, ensure_ascii=False).encode()
@@ -389,8 +389,8 @@ class DetectionTests(unittest.TestCase):
 
     def test_unchanged_foreign_text_mislabeled_en_fails_atomically(self):
         cases = (
-            ("Bitte pr\u00fcfe diese Route", "de"),
-            ("Veuillez v\u00e9rifier cette route", "fr"),
+            ("Bitte prüfe diese Route", "de"),
+            ("Veuillez vérifier cette route", "fr"),
             ("Tafadhali angalia njia hii", "sw"),
             ("kal mujhe result bata dena", "hi"),
             ("Por favor revisa esta ruta", "es"),
@@ -475,7 +475,7 @@ class DetectionTests(unittest.TestCase):
                 L.translate_request_report(raw, "anthropic"))
         self.assertFalse(report.changed)
         self.assertEqual(report.error, "")
-        # One 24-item wave per auto/forced-source pass, not fields   languages.
+        # One 24-item wave per auto/forced-source pass, not fields × languages.
         waves = (100 + L._WAVE_CHUNK_LIMIT - 1) // L._WAVE_CHUNK_LIMIT
         self.assertLessEqual(len(calls), waves * (1 + len(L._VALIDATION_LANGUAGES)))
 
@@ -487,9 +487,9 @@ class DetectionTests(unittest.TestCase):
             "Watch Die Hard tonight.",
             "Deploy Spring Boot now.",
             "The gifted engineer kindly reviewed the Docker API migration in Berlin.",
-            "Paris-based developer Fran\u00e7ois checked the Linux routing configuration.",
+            "Paris-based developer François checked the Linux routing configuration.",
             "Roman Polanski and Heidi Klum discussed the Gift protocol in Berlin.",
-            "Gabriel Garc\u00eda M\u00e1rquez inspired Isabel Allende during the Bogot\u00e1 conference.",
+            "Gabriel García Márquez inspired Isabel Allende during the Bogotá conference.",
         )
         for source in cases:
             with self.subTest(source=source):
@@ -514,13 +514,13 @@ class DetectionTests(unittest.TestCase):
 
     def test_foreign_text_cannot_bypass_with_english_anchors_or_api_terms(self):
         cases = (
-            ("Bitte pr\u00fcfe the Route", "de"),
-            ("Veuillez v\u00e9rifier the route", "fr"),
+            ("Bitte prüfe the Route", "de"),
+            ("Veuillez vérifier the route", "fr"),
             ("Tafadhali angalia the route", "sw"),
             ("kal the result bata dena", "hi"),
             ("Por favor revisa the ruta", "es"),
-            ("Bitte pr\u00fcfe API Docker jetzt", "de"),
-            ("Veuillez v\u00e9rifier API Docker maintenant", "fr"),
+            ("Bitte prüfe API Docker jetzt", "de"),
+            ("Veuillez vérifier API Docker maintenant", "fr"),
             ("Tafadhali angalia API Docker sasa", "sw"),
             ("kal API Docker check karo", "hi"),
             ("Revisa API Docker ahora", "es"),
@@ -528,7 +528,7 @@ class DetectionTests(unittest.TestCase):
             ("Kubernetes Linux deployment aaj test karo and fix the bug jaldi", "hi"),
             ("The engineer reviewed Docker; tafadhali angalia Redis na urekebishe route sasa", "sw"),
             ("Please deploy Kubernetes, kisha hakikisha huduma inafanya kazi vizuri", "sw"),
-            ("The backend engineer reviewed Docker, but bittte pr\u00fcfend Redis jetztt", "de"),
+            ("The backend engineer reviewed Docker, but bittte prüfend Redis jetztt", "de"),
             ("The developer reviewed the API avecc mercis; verifiez Redis maintenant", "fr"),
             ("Please inspect Docker pourr cettes route and bonjours from Paris", "fr"),
             ("The engineer reviewed Docker; tafadhalis angalie Redis na urekebishwe sasa", "sw"),
@@ -589,15 +589,15 @@ class DetectionTests(unittest.TestCase):
         self.assertIn("Spanish", out["system"])
 
     def test_real_google_batch_handles_mixed_source_languages_independently(self):
-        samples = ["hello world", "Por favor revisa esta ruta", "\u8bf7\u68c0\u67e5\u8fd9\u4e2a\u8def\u7531"]
+        samples = ["hello world", "Por favor revisa esta ruta", "请检查这个路由"]
         output = asyncio.run(L._google_translate_batch(samples))
         self.assertEqual(output, ["hello world", "Please check this route", "Please check this route"])
 
     def test_real_google_translator_handles_hindi_and_hinglish(self):
         samples = [
-            "\u0906\u092a Avery \u0939\u0948\u0902 \u0914\u0930 context \u0938\u0941\u0930\u0915\u094d\u0937\u093f\u0924 \u0930\u0916\u094b\u0964",
-            "AgentRouter \u0938\u093f\u0930\u094d\u092b Hindi block karta hai.",
-            "\u0915\u0932 \u092e\u0941\u091d\u0947 result \u092c\u0924\u093e\u0928\u093e\u0964",
+            "आप Ciel हैं और context सुरक्षित रखो।",
+            "AgentRouter सिर्फ Hindi block karta hai.",
+            "कल मुझे result बताना।",
         ]
         output = asyncio.run(L._google_translate_batch(samples))
         self.assertEqual(len(output), len(samples))
@@ -639,18 +639,18 @@ class RequestTranslationTests(unittest.TestCase):
     def test_anthropic_translates_natural_language_but_preserves_protocol(self):
         body = {
             "model": "claude-opus-4-8",
-            "system": "\u0906\u092a Avery \u0939\u0948\u0902. Keep API names exact.",
+            "system": "आप Ciel हैं. Keep API names exact.",
             "messages": [
                 {"role": "user", "content": [
-                    {"type": "text", "text": "\u092f\u0947 URL https://example.com \u0914\u0930 `max_tokens` \u092e\u0924 \u092c\u0926\u0932\u0928\u093e"},
+                    {"type": "text", "text": "ये URL https://example.com और `max_tokens` मत बदलना"},
                     {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
                 ]},
                 {"role": "assistant", "content": [
-                    {"type": "text", "text": "\u0920\u0940\u0915 \u0939\u0948"},
-                    {"type": "tool_use", "id": "toolu_exact", "name": "read_file", "input": {"path": "/tmp/\u0939\u093f\u0902\u0926\u0940.txt"}},
+                    {"type": "text", "text": "ठीक है"},
+                    {"type": "tool_use", "id": "toolu_exact", "name": "read_file", "input": {"path": "/tmp/हिंदी.txt"}},
                 ]},
                 {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_exact", "content": "\u092b\u093e\u0907\u0932 \u0928\u0939\u0940\u0902 \u092e\u093f\u0932\u0940"}
+                    {"type": "tool_result", "tool_use_id": "toolu_exact", "content": "फाइल नहीं मिली"}
                 ]},
             ],
         }
@@ -661,7 +661,7 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertIn("`max_tokens`", out["messages"][0]["content"][0]["text"])
         tool = out["messages"][1]["content"][1]
         self.assertEqual(tool["id"], "toolu_exact")
-        self.assertEqual(tool["input"], {"path": "/tmp/\u0939\u093f\u0902\u0926\u0940.txt"})
+        self.assertEqual(tool["input"], {"path": "/tmp/हिंदी.txt"})
         result = out["messages"][2]["content"][0]
         self.assertEqual(result["tool_use_id"], "toolu_exact")
         self.assertTrue(result["content"].startswith("EN<"))
@@ -670,18 +670,18 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_openai_preserves_tool_call_arguments_and_translates_tool_output(self):
         body = {"messages": [
-            {"role": "system", "content": "\u0906\u092a Avery \u0939\u0948\u0902"},
+            {"role": "system", "content": "आप Ciel हैं"},
             {"role": "user", "content": "kal mujhe bata dena"},
-            {"role": "assistant", "content": "\u0915\u0930 \u0930\u0939\u0940 \u0939\u0942\u0901", "tool_calls": [{
+            {"role": "assistant", "content": "कर रही हूँ", "tool_calls": [{
                 "id": "call_exact", "type": "function",
-                "function": {"name": "search", "arguments": '{"q":"\u0939\u093f\u0902\u0926\u0940"}'},
+                "function": {"name": "search", "arguments": '{"q":"हिंदी"}'},
             }]},
-            {"role": "tool", "tool_call_id": "call_exact", "content": "\u0928\u0924\u0940\u091c\u093e \u092e\u093f\u0932\u093e"},
+            {"role": "tool", "tool_call_id": "call_exact", "content": "नतीजा मिला"},
         ]}
         out, changed, _ = self.run_translate(body, "openai")
         self.assertTrue(changed)
         self.assertEqual(out["messages"][2]["tool_calls"][0]["id"], "call_exact")
-        self.assertEqual(out["messages"][2]["tool_calls"][0]["function"]["arguments"], '{"q":"\u0939\u093f\u0902\u0926\u0940"}')
+        self.assertEqual(out["messages"][2]["tool_calls"][0]["function"]["arguments"], '{"q":"हिंदी"}')
         self.assertTrue(out["messages"][3]["content"].startswith("EN<"))
 
     def test_english_only_body_is_byte_exact(self):
@@ -693,8 +693,8 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertEqual(fake.seen, [])
 
     def test_default_path_batches_many_context_fields_into_one_call(self):
-        body = {"system": "\u0906\u092a Avery \u0939\u0948\u0902", "messages": [
-            {"role": "user", "content": f"\u092e\u0941\u091d\u0947 result \u092c\u0924\u093e\u0928\u093e {i}"} for i in range(20)
+        body = {"system": "आप Ciel हैं", "messages": [
+            {"role": "user", "content": f"मुझे result बताना {i}"} for i in range(20)
         ]}
         calls = []
         async def fake_details(parts, proxy_urls=None, source_languages=None):
@@ -719,7 +719,7 @@ class RequestTranslationTests(unittest.TestCase):
              "content": f"English context fragment {i}"}
             for i in range(70)
         ]}
-        body["messages"].append({"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947 Avery, result \u092c\u0924\u093e\u0913"})
+        body["messages"].append({"role": "user", "content": "नमस्ते Boss, result बताओ"})
         calls = []
 
         async def fake_details(parts, proxy_urls=None, source_languages=None):
@@ -727,8 +727,8 @@ class RequestTranslationTests(unittest.TestCase):
                 return [(part, language) for part, language in
                         zip(parts, source_languages)]
             calls.append(list(parts))
-            return [("Hello Avery, tell me the result", "hi")
-                    if "\u0928\u092e\u0938\u094d\u0924\u0947" in part else
+            return [("Hello Boss, tell me the result", "hi")
+                    if "नमस्ते" in part else
                     (part, "en")
                     for part in parts]
 
@@ -739,12 +739,12 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertGreater(len(calls), 1)
         flattened = [part for wave in calls for part in wave]
         self.assertGreater(len(flattened), 64)
-        self.assertIn("\u0928\u092e\u0938\u094d\u0924\u0947 Avery, result \u092c\u0924\u093e\u0913", flattened)
+        self.assertIn("नमस्ते Boss, result बताओ", flattened)
         self.assertEqual(json.loads(raw)["messages"][-1]["content"],
-                         "Hello Avery, tell me the result")
+                         "Hello Boss, tell me the result")
 
     def test_payload_over_64k_is_chunked_without_hard_failure(self):
-        hindi = ("\u092f\u0939 \u090f\u0915 \u0932\u0902\u092c\u093e \u0905\u0928\u0941\u0935\u093e\u0926 \u092a\u0930\u0940\u0915\u094d\u0937\u0923 \u0935\u093e\u0915\u094d\u092f \u0939\u0948\u0964 " * 2200).strip()
+        hindi = ("यह एक लंबा अनुवाद परीक्षण वाक्य है। " * 2200).strip()
         self.assertGreater(len(hindi), 64_000)
         body = {"messages": [{"role": "user", "content": hindi}]}
         seen = []
@@ -762,11 +762,11 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertEqual(report.error, "")
         self.assertTrue(report.changed)
         self.assertGreater(len(seen), 16)
-        self.assertNotIn("\u092f\u0939 \u090f\u0915 \u0932\u0902\u092c\u093e", report.body.decode())
+        self.assertNotIn("यह एक लंबा", report.body.decode())
 
     def test_default_batch_path_restores_protected_code_and_url(self):
         body = {"messages": [{"role": "user", "content":
-            "\u092f\u0939 `API_KEY` \u0914\u0930 https://x.test/\u0939\u093f\u0902\u0926\u0940 \u092c\u093f\u0932\u094d\u0915\u0941\u0932 \u092e\u0924 \u092c\u0926\u0932\u0928\u093e"}]}
+            "यह `API_KEY` और https://x.test/हिंदी बिल्कुल मत बदलना"}]}
         async def fake_details(parts, proxy_urls=None, source_languages=None):
             if source_languages:
                 return [(part, language) for part, language in
@@ -778,10 +778,10 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertTrue(changed)
         text = json.loads(raw)["messages"][0]["content"]
         self.assertIn("`API_KEY`", text)
-        self.assertIn("https://x.test/\u0939\u093f\u0902\u0926\u0940", text)
+        self.assertIn("https://x.test/हिंदी", text)
 
     def test_translation_failure_returns_original_bytes(self):
-        body = {"messages": [{"role": "user", "content": "\u092e\u0941\u091d\u0947 result \u092c\u0924\u093e\u0928\u093e"}]}
+        body = {"messages": [{"role": "user", "content": "मुझे result बताना"}]}
         raw = json.dumps(body, ensure_ascii=False).encode()
         async def failed_details(parts, proxy_urls=None, source_languages=None):
             raise RuntimeError("translator unavailable")
@@ -792,8 +792,8 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_incomplete_translation_batch_returns_original_bytes(self):
         body = {"messages": [
-            {"role": "user", "content": "\u092e\u0941\u091d\u0947 result \u092c\u0924\u093e\u0928\u093e"},
-            {"role": "assistant", "content": "\u0920\u0940\u0915 \u0939\u0948"},
+            {"role": "user", "content": "मुझे result बताना"},
+            {"role": "assistant", "content": "ठीक है"},
         ]}
         raw = json.dumps(body, ensure_ascii=False).encode()
 
@@ -808,7 +808,7 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_cross_wave_result_count_mismatch_fails_atomically(self):
         body = {"messages": [{
-            "role": "user", "content": f"\u0935\u093f\u0938\u094d\u0924\u0943\u0924 \u0905\u0928\u0941\u0930\u094b\u0927 {index}"
+            "role": "user", "content": f"विस्तृत अनुरोध {index}"
         } for index in range(49)]}
         raw = json.dumps(body, ensure_ascii=False).encode()
         calls = []
@@ -828,7 +828,7 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertIn("length mismatch", report.error)
 
     def test_unchanged_translation_result_fails_atomically(self):
-        body = {"messages": [{"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947"}]}
+        body = {"messages": [{"role": "user", "content": "नमस्ते"}]}
         raw = json.dumps(body, ensure_ascii=False).encode()
 
         async def unchanged_details(parts, proxy_urls=None, source_languages=None):
@@ -843,12 +843,12 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_partially_non_english_translation_result_fails_atomically(self):
         body = {"messages": [{
-            "role": "user", "content": "\u0915\u0943\u092a\u092f\u093e \u092f\u0939 \u0905\u0928\u0941\u0930\u094b\u0927 \u091c\u093e\u0901\u091a\u0947\u0902"
+            "role": "user", "content": "कृपया यह अनुरोध जाँचें"
         }]}
         raw = json.dumps(body, ensure_ascii=False).encode()
 
         async def partial_details(parts, proxy_urls=None, source_languages=None):
-            return [("Please check \u092f\u0939 \u0905\u0928\u0941\u0930\u094b\u0927", "hi") for _ in parts]
+            return [("Please check यह अनुरोध", "hi") for _ in parts]
 
         with patch.object(L, "_google_translate_details_batch",
                           side_effect=partial_details):
@@ -858,10 +858,10 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertIn("not English", report.error)
 
     def test_large_translation_validation_scans_full_result_atomically(self):
-        source = "\u0915\u0943\u092a\u092f\u093e \u092a\u0930\u093f\u0923\u093e\u092e \u092c\u0924\u093e\u090f\u0902"
+        source = "कृपया परिणाम बताएं"
         body = {"messages": [{"role": "user", "content": source}]}
         raw = json.dumps(body, ensure_ascii=False).encode()
-        residual = "\u0939\u093f\u0902\u0926\u0940"
+        residual = "हिंदी"
         translated = "E" * 3000 + residual + "E" * 5013
         self.assertGreater(len(translated), L._DETECTION_SAMPLE_SIZE)
         self.assertNotIn(residual, L._detection_sample(translated))
@@ -878,8 +878,8 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_source_residuals_after_char_7000_fail_atomically(self):
         cases = (
-            ("de", "Bitte pr\u00fcfe diese Route und sage Danke", "\uff24\uff21\uff2e\uff2b\uff25"),
-            ("fr", "Veuillez v\u00e9rifier cette route et dire merci", "merci"),
+            ("de", "Bitte prüfe diese Route und sage Danke", "ＤＡＮＫＥ"),
+            ("fr", "Veuillez vérifier cette route et dire merci", "merci"),
             ("sw", "Tafadhali angalia njia hii", "tafadhali"),
             ("hi", "kal mujhe result bata dena", "mujhe"),
             ("es", "Por favor revisa esta ruta y di gracias", "gracias"),
@@ -925,8 +925,8 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_paraphrased_latin_residuals_after_char_7000_fail_atomically(self):
         cases = (
-            ("de", "Bitte pr\u00fcfe diese Route", "danke", "thank you"),
-            ("fr", "Veuillez v\u00e9rifier cette route", "merci", "THANK YOU"),
+            ("de", "Bitte prüfe diese Route", "danke", "thank you"),
+            ("fr", "Veuillez vérifier cette route", "merci", "THANK YOU"),
             ("es", "Por favor revisa esta ruta", "gracias", "thank you"),
             ("hi", "kal result bata dena", "mujhe", "me"),
         )
@@ -974,8 +974,8 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_forced_source_validation_accepts_technical_english_and_places(self):
         cases = (
-            ("de", "Bitte pr\u00fcfe diese Route", "Berlin and Munich"),
-            ("fr", "Veuillez v\u00e9rifier cette route", "Paris and Lyon"),
+            ("de", "Bitte prüfe diese Route", "Berlin and Munich"),
+            ("fr", "Veuillez vérifier cette route", "Paris and Lyon"),
             ("es", "Por favor revisa esta ruta", "Madrid and Toledo"),
             ("hi", "kal result bata dena", "Delhi and Mumbai"),
         )
@@ -1009,7 +1009,7 @@ class RequestTranslationTests(unittest.TestCase):
                                     for _parts, source_languages in calls))
 
     def test_missing_or_english_source_metadata_fails_atomically(self):
-        source = "Bitte pr\u00fcfe diese Route"
+        source = "Bitte prüfe diese Route"
         translated = "Please inspect this route; danke"
         raw = json.dumps({"messages": [{"role": "user", "content": source}]}, ensure_ascii=False).encode()
         for metadata in ("", "en"):
@@ -1023,7 +1023,7 @@ class RequestTranslationTests(unittest.TestCase):
                 self.assertIn("invalid source-language metadata", report.error)
 
     def test_forced_source_typeerror_fails_atomically(self):
-        source = "Bitte pr\u00fcfe diese Route"
+        source = "Bitte prüfe diese Route"
         translated = "Please inspect this route; danke"
         raw = json.dumps({"messages": [{"role": "user", "content": source}]}, ensure_ascii=False).encode()
         async def typeerror_details(parts, proxy_urls=None, source_languages=None):
@@ -1038,7 +1038,7 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_contextual_validation_accepts_names_cognates_and_embedded_english(self):
         cases = (
-            ("de", "Bitte pr\u00fcfe Berlin Docker und Redis", "Please check Berlin Docker and Redis."),
+            ("de", "Bitte prüfe Berlin Docker und Redis", "Please check Berlin Docker and Redis."),
             ("fr", "Ce point important concerne Paris", "This important point concerns Paris."),
             ("sw", "Tafadhali angalia Nairobi routing", "Please check Nairobi routing."),
             ("hi", "GitHub check karke batao", "Check GitHub and tell me."),
@@ -1061,12 +1061,12 @@ class RequestTranslationTests(unittest.TestCase):
         cases = (
             (
                 "de",
-                "Bitte pr\u00fcfe API JSON und model Claude-Opus-5",
+                "Bitte prüfe API JSON und model Claude-Opus-5",
                 "Please check API JSON and model Claude-Opus-5.",
             ),
             (
                 "fr",
-                "Veuillez v\u00e9rifier PostgreSQL endpoint et HTTP protocol",
+                "Veuillez vérifier PostgreSQL endpoint et HTTP protocol",
                 "Please verify the PostgreSQL endpoint and HTTP protocol.",
             ),
             (
@@ -1098,7 +1098,7 @@ class RequestTranslationTests(unittest.TestCase):
                     json.loads(report.body)["messages"][0]["content"], output)
 
     def test_residual_in_protected_spans_remains_byte_exact(self):
-        source = "Bitte pr\u00fcfe https://example.test/danke und `danke`"
+        source = "Bitte prüfe https://example.test/danke und `danke`"
         raw = json.dumps(
             {"messages": [{"role": "user", "content": source}]},
             ensure_ascii=False,
@@ -1108,7 +1108,7 @@ class RequestTranslationTests(unittest.TestCase):
                                     source_languages=None):
             if source_languages:
                 return [(part, "de") for part in parts]
-            self.assertEqual(parts, ["Bitte pr\u00fcfe", "und"])
+            self.assertEqual(parts, ["Bitte prüfe", "und"])
             return [("Please check", "de"), ("and", "de")]
 
         with patch.object(L, "_google_translate_details_batch",
@@ -1122,8 +1122,8 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_marker_shaped_text_in_protected_fields_is_byte_exact(self):
         marker = "<<<CIEL_XLATE_00000000>>>"
-        body = {"messages": [{"role": "user", "content": "\u0907\u0938\u0947 \u092a\u0922\u093c\u094b `" + marker + "`"},
-                             {"role": "assistant", "content": "\u0920\u0940\u0915 \u0939\u0948", "tool_calls": [{
+        body = {"messages": [{"role": "user", "content": "इसे पढ़ो `" + marker + "`"},
+                             {"role": "assistant", "content": "ठीक है", "tool_calls": [{
                                  "id": marker, "type": "function",
                                  "function": {"name": "x", "arguments": json.dumps({"v": marker})},
                              }]}]}
@@ -1145,14 +1145,14 @@ class RequestTranslationTests(unittest.TestCase):
         self.assertEqual(json.loads(call["function"]["arguments"])["v"], marker)
 
     def test_absent_tools_field_stays_absent(self):
-        body = {"messages": [{"role": "user", "content": "\u8bf7\u68c0\u67e5\u8fd9\u4e2a\u8def\u7531"}]}
+        body = {"messages": [{"role": "user", "content": "请检查这个路由"}]}
         out, changed, _ = self.run_translate(body)
         self.assertTrue(changed)
         self.assertNotIn("tools", out)
 
     def test_unmatched_braces_do_not_cause_quadratic_scan(self):
         import time
-        text = "{" * 10_000 + " \u092e\u0941\u091d\u0947 \u092c\u0924\u093e\u0913"
+        text = "{" * 10_000 + " मुझे बताओ"
         started = time.monotonic()
         L._protected_ranges(text)
         self.assertLess(time.monotonic() - started, 0.5)
@@ -1160,13 +1160,13 @@ class RequestTranslationTests(unittest.TestCase):
     def test_developer_input_text_and_nested_schema_descriptions_translate(self):
         body = {
             "messages": [
-                {"role": "developer", "content": "\u0906\u092a \u0928\u093f\u092f\u092e \u0927\u094d\u092f\u093e\u0928 \u0938\u0947 \u092e\u093e\u0928\u0947\u0902"},
-                {"role": "user", "content": [{"type": "input_text", "text": "\u8bf7\u68c0\u67e5\u8fd9\u4e2a\u8def\u7531"}]},
+                {"role": "developer", "content": "आप नियम ध्यान से मानें"},
+                {"role": "user", "content": [{"type": "input_text", "text": "请检查这个路由"}]},
             ],
             "tools": [{"type": "function", "function": {
-                "name": "check", "description": "\u092e\u093e\u0930\u094d\u0917 \u091c\u093e\u0902\u091a\u0947\u0902",
+                "name": "check", "description": "मार्ग जांचें",
                 "parameters": {"type": "object", "properties": {
-                    "path": {"type": "string", "description": "\u091c\u093e\u0902\u091a\u0928\u0947 \u0935\u093e\u0932\u093e \u092e\u093e\u0930\u094d\u0917"}
+                    "path": {"type": "string", "description": "जांचने वाला मार्ग"}
                 }},
             }}],
         }
@@ -1182,21 +1182,21 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_nested_schema_default_payload_is_never_translated(self):
         default_payload = {
-            "description": "\u0907\u0938\u0947 \u091c\u0938 \u0915\u093e \u0924\u0938 \u0930\u0916\u0947\u0902",
-            "nested": {"title": "\u8bf7\u52ff\u7ffb\u8bd1", "value": "\u0928\u092e\u0938\u094d\u0924\u0947"},
+            "description": "इसे जस का तस रखें",
+            "nested": {"title": "请勿翻译", "value": "नमस्ते"},
         }
         body = {
-            "messages": [{"role": "user", "content": "\u092e\u093e\u0930\u094d\u0917 \u091c\u093e\u0902\u091a\u0947\u0902"}],
+            "messages": [{"role": "user", "content": "मार्ग जांचें"}],
             "tools": [{"type": "function", "function": {
                 "name": "check",
                 "parameters": {"type": "object", "properties": {
                     "options": {
                         "type": "object",
-                        "description": "\u0935\u093f\u0915\u0932\u094d\u092a \u092c\u0924\u093e\u090f\u0902",
+                        "description": "विकल्प बताएं",
                         "default": default_payload,
-                        "examples": [{"description": "\u8bf7\u52ff\u7ffb\u8bd1"}],
-                        "const": {"title": "\u0928 \u092c\u0926\u0932\u0947\u0902"},
-                        "enum": [{"description": "\u092e\u0924 \u092c\u0926\u0932\u094b"}],
+                        "examples": [{"description": "请勿翻译"}],
+                        "const": {"title": "न बदलें"},
+                        "enum": [{"description": "मत बदलो"}],
                     }
                 }},
             }}],
@@ -1206,64 +1206,64 @@ class RequestTranslationTests(unittest.TestCase):
         options = out["tools"][0]["function"]["parameters"]["properties"]["options"]
         self.assertTrue(options["description"].startswith("EN<"))
         self.assertEqual(options["default"], default_payload)
-        self.assertEqual(options["examples"], [{"description": "\u8bf7\u52ff\u7ffb\u8bd1"}])
-        self.assertEqual(options["const"], {"title": "\u0928 \u092c\u0926\u0932\u0947\u0902"})
-        self.assertEqual(options["enum"], [{"description": "\u092e\u0924 \u092c\u0926\u0932\u094b"}])
+        self.assertEqual(options["examples"], [{"description": "请勿翻译"}])
+        self.assertEqual(options["const"], {"title": "न बदलें"})
+        self.assertEqual(options["enum"], [{"description": "मत बदलो"}])
         sent = "\n".join(seen)
-        for protected in ("\u0907\u0938\u0947 \u091c\u0938 \u0915\u093e \u0924\u0938 \u0930\u0916\u0947\u0902", "\u8bf7\u52ff\u7ffb\u8bd1", "\u0928 \u092c\u0926\u0932\u0947\u0902", "\u092e\u0924 \u092c\u0926\u0932\u094b"):
+        for protected in ("इसे जस का तस रखें", "请勿翻译", "न बदलें", "मत बदलो"):
             self.assertNotIn(protected, sent)
 
     def test_code_fences_inline_code_urls_and_json_are_never_sent_to_translator(self):
         body = {"messages": [{"role": "user", "content":
-            "\u092f\u0939 \u0926\u0947\u0916\u094b ```python\nprint('\u0928\u092e\u0938\u094d\u0924\u0947')\n``` \u0914\u0930 `API_KEY` https://x.test/p?q=\u0939\u093f\u0902\u0926\u0940 \u0914\u0930 {\"name\":\"\u0939\u093f\u0902\u0926\u0940\"}"}]}
+            "यह देखो ```python\nprint('नमस्ते')\n``` और `API_KEY` https://x.test/p?q=हिंदी और {\"name\":\"हिंदी\"}"}]}
         out, changed, seen = self.run_translate(body)
         self.assertTrue(changed)
         sent = "\n".join(seen)
-        self.assertNotIn("print('\u0928\u092e\u0938\u094d\u0924\u0947')", sent)
+        self.assertNotIn("print('नमस्ते')", sent)
         self.assertNotIn("API_KEY", sent)
         self.assertNotIn("https://x.test", sent)
-        self.assertNotIn('{"name":"\u0939\u093f\u0902\u0926\u0940"}', sent)
+        self.assertNotIn('{"name":"हिंदी"}', sent)
         text = out["messages"][0]["content"]
-        self.assertIn("```python\nprint('\u0928\u092e\u0938\u094d\u0924\u0947')\n```", text)
+        self.assertIn("```python\nprint('नमस्ते')\n```", text)
         self.assertIn("`API_KEY`", text)
-        self.assertIn("https://x.test/p?q=\u0939\u093f\u0902\u0926\u0940", text)
-        self.assertIn('{"name":"\u0939\u093f\u0902\u0926\u0940"}', text)
+        self.assertIn("https://x.test/p?q=हिंदी", text)
+        self.assertIn('{"name":"हिंदी"}', text)
 
     def test_parenthesized_url_is_byte_exact_and_never_translated(self):
-        url = "https://x.test/\u092e\u093e\u0930\u094d\u0917(\u0939\u093f\u0902\u0926\u0940)"
-        body = {"messages": [{"role": "user", "content": f"\u092f\u0939 URL {url} \u092e\u0924 \u092c\u0926\u0932\u0928\u093e"}]}
+        url = "https://x.test/मार्ग(हिंदी)"
+        body = {"messages": [{"role": "user", "content": f"यह URL {url} मत बदलना"}]}
         out, changed, seen = self.run_translate(body)
         self.assertTrue(changed)
         self.assertIn(url, out["messages"][0]["content"])
-        self.assertNotIn("(\u0939\u093f\u0902\u0926\u0940)", "\n".join(seen))
+        self.assertNotIn("(हिंदी)", "\n".join(seen))
 
     def test_balanced_parenthesized_url_stops_before_trailing_prose(self):
-        url = "https://x.test/\u092e\u093e\u0930\u094d\u0917(\u0939\u093f\u0902\u0926\u0940)"
-        body = {"messages": [{"role": "user", "content": f"\u092f\u0939 URL {url},\u092b\u093f\u0930 \u0907\u0938\u0947 \u092c\u0926\u0932\u094b"}]}
+        url = "https://x.test/मार्ग(हिंदी)"
+        body = {"messages": [{"role": "user", "content": f"यह URL {url},फिर इसे बदलो"}]}
         out, changed, seen = self.run_translate(body)
         self.assertTrue(changed)
         self.assertIn(url, out["messages"][0]["content"])
         sent = "\n".join(seen)
-        self.assertNotIn("(\u0939\u093f\u0902\u0926\u0940)", sent)
-        self.assertIn("\u0907\u0938\u0947 \u092c\u0926\u0932\u094b", sent)
+        self.assertNotIn("(हिंदी)", sent)
+        self.assertIn("इसे बदलो", sent)
 
     def test_payload_strictly_over_four_million_realistic_hindi_hinglish(self):
         paragraphs = [
-            "\u0906\u091c gateway \u0915\u0940 request pipeline \u0915\u093e \u0935\u093f\u0938\u094d\u0924\u0943\u0924 \u092a\u0930\u0940\u0915\u094d\u0937\u0923 \u0915\u0930\u0928\u093e \u0939\u0948 \u0924\u093e\u0915\u093f \u0939\u0930 \u0938\u0902\u0926\u0947\u0936 \u0938\u0941\u0930\u0915\u094d\u0937\u093f\u0924 \u0924\u0930\u0940\u0915\u0947 \u0938\u0947 English \u092e\u0947\u0902 \u092c\u0926\u0932\u0947 \u0914\u0930 \u0915\u094b\u0908 \u0909\u092a\u092f\u094b\u0917\u0940 \u0938\u0902\u0926\u0930\u094d\u092d \u0928 \u091b\u0942\u091f\u0947\u0964 ",
-            "\u0915\u0943\u092a\u092f\u093e routing \u0915\u0940 \u092a\u0942\u0930\u0940 \u0938\u094d\u0925\u093f\u0924\u093f \u0938\u092e\u091d\u093e\u0915\u0930 \u092c\u0924\u093e\u0913, lekin model name, tool id, arguments aur configuration values bilkul mat badalna\u0964 ",
-            "\u091c\u092c upstream \u0909\u092a\u0932\u092c\u094d\u0927 \u0928 \u0939\u094b \u0924\u092c \u0938\u0939\u0940 \u0915\u093e\u0930\u0923 log \u0915\u0930\u0928\u093e \u0914\u0930 \u0938\u093e\u092b \u092c\u0924\u093e\u0928\u093e \u0915\u093f request \u0906\u0917\u0947 \u092d\u0947\u091c\u0940 \u0917\u0908 \u0925\u0940 \u092f\u093e \u092a\u0939\u0932\u0947 \u0939\u0940 \u0930\u094b\u0915 \u0926\u0940 \u0917\u0908 \u0925\u0940\u0964 ",
-            "\u0932\u0902\u092c\u0940 \u092c\u093e\u0924\u091a\u0940\u0924 \u092e\u0947\u0902 bounded waves \u0915\u093e \u0909\u092a\u092f\u094b\u0917 \u0915\u0930\u094b \u0924\u093e\u0915\u093f memory \u0928\u093f\u092f\u0902\u0924\u094d\u0930\u093f\u0924 \u0930\u0939\u0947 \u0914\u0930 \u0939\u0930 paragraph \u0915\u093e \u0915\u094d\u0930\u092e \u0909\u0938\u0940 \u0924\u0930\u0939 \u092c\u0928\u093e \u0930\u0939\u0947\u0964 ",
-            "Code fence, inline command, URL \u0914\u0930 JSON \u0909\u0926\u093e\u0939\u0930\u0923 \u091c\u0938 \u0915\u0947 \u0924\u0938 \u0930\u0939\u0928\u0947 \u091a\u093e\u0939\u093f\u090f \u0915\u094d\u092f\u094b\u0902\u0915\u093f \u0907\u0928\u0915\u093e \u090f\u0915 byte \u092c\u0926\u0932\u0928\u093e \u092d\u0940 integration \u0915\u094b \u0924\u094b\u0921\u093c \u0938\u0915\u0924\u093e \u0939\u0948\u0964 ",
+            "आज gateway की request pipeline का विस्तृत परीक्षण करना है ताकि हर संदेश सुरक्षित तरीके से English में बदले और कोई उपयोगी संदर्भ न छूटे। ",
+            "कृपया routing की पूरी स्थिति समझाकर बताओ, lekin model name, tool id, arguments aur configuration values bilkul mat badalna। ",
+            "जब upstream उपलब्ध न हो तब सही कारण log करना और साफ बताना कि request आगे भेजी गई थी या पहले ही रोक दी गई थी। ",
+            "लंबी बातचीत में bounded waves का उपयोग करो ताकि memory नियंत्रित रहे और हर paragraph का क्रम उसी तरह बना रहे। ",
+            "Code fence, inline command, URL और JSON उदाहरण जस के तस रहने चाहिए क्योंकि इनका एक byte बदलना भी integration को तोड़ सकता है। ",
         ]
         prose = ""
         index = 0
         while len(prose) <= 4_000_000:
-            prose += f"\u0905\u0928\u0941\u091a\u094d\u091b\u0947\u0926 {index}: {paragraphs[index % len(paragraphs)]}"
+            prose += f"अनुच्छेद {index}: {paragraphs[index % len(paragraphs)]}"
             index += 1
         protected = (
             "\n```python\nMODEL = 'claude-opus-4-8'\nprint(MODEL)\n```\n"
-            "`max_tokens` https://example.test/\u092e\u093e\u0930\u094d\u0917?q=\u0939\u093f\u0902\u0926\u0940 "
-            '{"model":"claude-opus-4-8","tool_id":"toolu_exact","text":"\u0928\u092e\u0938\u094d\u0924\u0947"}'
+            "`max_tokens` https://example.test/मार्ग?q=हिंदी "
+            '{"model":"claude-opus-4-8","tool_id":"toolu_exact","text":"नमस्ते"}'
         )
         content = prose + protected
         body = {"model": "claude-opus-4-8", "messages": [{
@@ -1291,7 +1291,7 @@ class RequestTranslationTests(unittest.TestCase):
         translated = out["messages"][0]["content"]
         self.assertIn(protected, translated)
         self.assertEqual(out["model"], "claude-opus-4-8")
-        self.assertNotIn("\u0906\u091c gateway", translated)
+        self.assertNotIn("आज gateway", translated)
 
     def test_translation_route_fallback_uses_next_backend_and_logs_causes(self):
         class FakeResponse:
@@ -1315,7 +1315,7 @@ class RequestTranslationTests(unittest.TestCase):
                 return FakeResponse(url == L._TRANSLATION_BACKENDS[1])
 
         with patch.object(L.httpx, "AsyncClient", return_value=FakeClient()):
-            result = asyncio.run(L._google_translate_details_batch(["\u0928\u092e\u0938\u094d\u0924\u0947"]))
+            result = asyncio.run(L._google_translate_details_batch(["नमस्ते"]))
         self.assertEqual(result, [("Hello", "hi")])
         self.assertEqual(called, list(L._TRANSLATION_BACKENDS))
 
@@ -1345,7 +1345,7 @@ class RequestTranslationTests(unittest.TestCase):
         with patch.object(L, "_ROUTE_TIMEOUT_SECONDS", 0.02), \
              patch.object(L.httpx, "AsyncClient", side_effect=FakeClient):
             result = asyncio.run(L._google_translate_details_batch(
-                ["\u0928\u092e\u0938\u094d\u0924\u0947"], proxy_urls=["http://dead-proxy"]))
+                ["नमस्ते"], proxy_urls=["http://dead-proxy"]))
         self.assertEqual(result, [("Hello", "hi")])
         self.assertEqual(called, [
             ("http://dead-proxy", L._TRANSLATION_BACKENDS[0]),
@@ -1367,7 +1367,7 @@ class RequestTranslationTests(unittest.TestCase):
         with patch.object(L.httpx, "AsyncClient", side_effect=FakeClient):
             with self.assertRaises(RuntimeError) as raised:
                 asyncio.run(L._google_translate_details_batch(
-                    ["\u0928\u092e\u0938\u094d\u0924\u0947"], proxy_urls=["http://proxy-one"]))
+                    ["नमस्ते"], proxy_urls=["http://proxy-one"]))
         detail = str(raised.exception)
         for backend in L._TRANSLATION_BACKENDS:
             self.assertIn(backend, detail)
@@ -1389,7 +1389,7 @@ class RequestTranslationTests(unittest.TestCase):
 
     def test_preserves_spacing_around_protected_spans(self):
         body = {"messages": [{"role": "user", "content":
-            "API key \u092e\u0924 \u092c\u0926\u0932\u0928\u093e\u0964 `max_tokens` same \u0930\u0916\u094b\u0964"}]}
+            "API key मत बदलना। `max_tokens` same रखो।"}]}
         out, changed, _ = self.run_translate(body)
         self.assertTrue(changed)
         text = out["messages"][0]["content"]

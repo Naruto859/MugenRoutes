@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Test translation backend management and the dashboard diagnostic route."""
+"""T5: /admin/translation/* routes (2026-09-14).
+
+list | update | delete | test. The test route performs ONE REAL tiny
+translation through the backend (not a ping) — Boss's "test karke dikhao"
+standard: an API call that didn't raise is a claim, not a verification.
+"""
 import asyncio, json, sys, unittest
 from unittest.mock import patch
 
-
+REPO = "/root/gw-preview/repo"
+sys.path.insert(0, REPO)
 
 
 class AdminTranslationAPITests(unittest.TestCase):
@@ -52,7 +58,7 @@ class AdminTranslationAPITests(unittest.TestCase):
                 "role": "assistant", "content": "Hello world"}}]})
         tr = llm_translate.LLMTranslator(row, http_call=fake_http)
         with patch.object(llm_translate, "LLMTranslator", return_value=tr):
-            result = asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u0941\u0928\u093f\u092f\u093e"))
+            result = asyncio.run(tr("नमस्ते दुनिया"))
         self.assertEqual(result, "Hello world")
 
     def test_backend_test_route_reports_failure_honestly(self):
@@ -65,7 +71,7 @@ class AdminTranslationAPITests(unittest.TestCase):
             return 500, "boom"
         tr = llm_translate.LLMTranslator(row, http_call=dead_http)
         with self.assertRaises(RuntimeError):
-            asyncio.run(tr("\u0928\u092e\u0938\u094d\u0924\u0947"))
+            asyncio.run(tr("नमस्ते"))
 
 
 if __name__ == "__main__":

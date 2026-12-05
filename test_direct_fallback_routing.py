@@ -2,8 +2,10 @@
 """Unit tests verifying direct routing, round-robin retry cycling, and fallback logic in _resolve_candidates."""
 import json
 import unittest
+import sys
 from unittest.mock import patch
 
+sys.path.insert(0, "/root/gw-preview/repo")
 from app import forwarder as F
 
 
@@ -38,7 +40,7 @@ class DirectFallbackRoutingTests(unittest.TestCase):
         """When 1 dedicated proxy is set and fallback is OFF, all retries stay on that proxy."""
         tgt = {
             "name": "one-proxy-ep",
-            "custom_proxies": json.dumps(["http://192.0.2.200:8888"]),
+            "custom_proxies": json.dumps(["http://100.97.11.41:8888"]),
             "proxy_priority": json.dumps(["custom_0"]),
             "proxy_fallback": 0,
         }
@@ -50,7 +52,7 @@ class DirectFallbackRoutingTests(unittest.TestCase):
             attempted.add("custom_0")
 
     def test_three_proxies_fallback_off_cycles_round_robin(self):
-        """Cycle three dedicated proxies over five retries with fallback off.
+        """Boss's scenario: 3 proxies configured, fallback OFF, 5 retries.
         Attempts 1->p1, 2->p2, 3->p3, then 4->p1, 5->p2 (round-robin cycle).
         """
         tgt = {
@@ -101,12 +103,14 @@ class DirectFallbackRoutingTests(unittest.TestCase):
         with patch.object(F.proxy_pool, "ordered_for_request", return_value=[pooled]):
             c4 = F._resolve_candidates(tgt, attempted, 3, attempt_idx=3)
         self.assertEqual(c4, [pooled])
+        self.assertNotEqual(c4[0]["id"], "custom_1")
+        self.assertNotEqual(c4[0]["id"], "custom_2")
 
     def test_custom_then_direct_priority(self):
         """When priority is [custom_0, direct], attempt 1 uses custom_0 and attempt 2 uses direct."""
         tgt = {
             "name": "ep-custom-then-direct",
-            "custom_proxies": json.dumps(["http://192.0.2.200:8888"]),
+            "custom_proxies": json.dumps(["http://100.97.11.41:8888"]),
             "proxy_priority": json.dumps(["custom_0", "direct"]),
             "proxy_fallback": 0,
         }

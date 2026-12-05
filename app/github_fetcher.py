@@ -88,7 +88,8 @@ async def auto_fetch_loop():
     """Background loop that fetches proxies periodically."""
     log.info("Starting GitHub Auto-Fetcher loop...")
     while True:
-        enabled = db.get_setting("github_fetcher_enabled", "0") == "1"
+        # Check if auto-fetch is enabled in DB (default to on for now, can be added to UI later)
+        enabled = db.get_setting("github_fetcher_enabled", "1") == "1"
         if enabled:
             try:
                 log.info("Fetching fresh proxies from GitHub...")

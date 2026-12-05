@@ -300,7 +300,7 @@ async def _run_tool(name, args):
 
 
 def _key_count(e):
-    """Primary + spare keys on an endpoint. Counts only \u2014 never the values."""
+    """Primary + spare keys on an endpoint. Counts only, with values omitted."""
     n = 1 if (e.get("api_key") or "").strip() else 0
     try:
         extra = json.loads(e.get("extra_keys") or "[]")
@@ -372,7 +372,9 @@ def _brain_config(cfg):
         }
     # Default: route through THIS gateway on loopback, so the assistant inherits the
     # whole endpoint/proxy/failover chain the operator has configured.
-    # Use the configured port so the assistant reaches this instance.
+    # The port was hardcoded to 8787, which meant every instance on another port
+    # (staging 9787, preview 9790) pointed its assistant at a different gateway or at
+    # nothing at all. Read the port this process is actually serving.
     gk = db.get_setting("gateway_key", "")
     port = os.environ.get("PORT", "8787")
     return {
@@ -387,7 +389,7 @@ def _brain_config(cfg):
 
 async def chat(messages, cfg=None, max_rounds=5):
     """Run a tool-calling conversation. `messages` is [{role, content}].
-    Returns {reply, actions:[...]} \u2014 actions is a list of tool results for the UI."""
+    Returns {reply, actions:[...]}. The actions list contains tool results for the UI."""
     brain = _brain_config(cfg)
     actions = []
     approvals = []

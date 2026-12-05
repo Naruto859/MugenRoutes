@@ -80,7 +80,7 @@ def _ded_cooldown_sec():
 #        `user=newapi database=new-api` ... (postgres): tls error"}}
 # Failover worked  -  the next provider served the request  -  but nothing REMEMBERED
 # the outage, so all 4 requests in that window paid the same toll: hit the dead
-# provider first, wait ~5s, log a scary 500, then start over. operator saw a dashboard
+# provider first, wait ~5s, log a scary 500, then start over. Boss saw a dashboard
 # full of red rows for requests that actually succeeded, and every one of those
 # rows was avoidable.
 #
@@ -224,7 +224,9 @@ def _get_dedicated_candidates(tgt, max_needed):
         if not isinstance(p_id, str):
             continue
         if p_id == "direct":
-            # Try explicitly configured direct routes in proxy priority order.
+            # Explicit no-proxy exit for endpoints that answer direct from this
+            # VPS (camel-hub does; some hosts CF-block it  -  those just don't
+            # list 'direct'). Tried in priority order like any dedicated proxy.
             candidates.append({"id": "__direct__", "url": ""})
         elif p_id == "scrape.do" and scrape_token:
             candidates.append({"id": "scrape", "url": f"http://{scrape_token}&customHeaders=true:@proxy.scrape.do:8080"})
@@ -587,8 +589,24 @@ _PROXY_LOCAL_MARKERS = (
     "sslerror", "timeoutexception",
 )
 
-# Repeating these stream failures across distinct exits can indicate an upstream
-# problem. CONNECT failures still apply to the individual proxy.
+# A SUBSET of the above that CANNOT be the exit IP's fault when it repeats across
+# DIFFERENT exit IPs (Ciel, 2026-09-05  -  this is Boss's "credit to tha, phir sab
+# fail kyun hua" root cause).
+#
+# Measured on 2026-09-04 18:16-18:39: api.justwoker.icu returned HTTP 200 SSE
+# streams that ended with no `message_stop` on ALL FOUR of its proxies in turn
+# (OPPO, the 164.68 relay, POCO, scrape.do), then gorouter.app did exactly the
+# same on all four. Four unrelated exit IPs producing one identical verdict is
+# the upstream's own behaviour  -  the provider was cutting streams mid-generation.
+# But `_proxy_local()` classified each one as a transport fault, so the endpoint
+# was never blamed and the router dutifully spent every proxy it had: 8 attempts
+# and ~300 SECONDS before it even reached the third provider. The client then saw
+# tabitoken's 403 (out of credit) and Boss reasonably concluded "the credit story
+# does not add up"  -  it did not, because the 403 was the last domino, not the
+# first.
+#
+# A CONNECT-level failure is deliberately NOT here: a switched-off phone really
+# is proxy-local, and rotating away from it is correct.
 _UPSTREAM_STREAM_MARKERS = ("incomplete", "truncated", "empty-stream", "non-sse")
 
 
@@ -626,8 +644,21 @@ def _skip_backoff(detail):
     return any(m in d for m in _PROXY_LOCAL_MARKERS)
 
 
-# Apply size refusals to the current provider. Other providers may use
-# different limits and tokenizers.
+# Markers that identify a refusal caused by THE REQUEST'S SIZE. Retrying such a
+# request on another PROXY or another KEY of the SAME provider cannot succeed  -
+# identical bytes reach the identical tokenizer, so the verdict is identical.
+# Failing over to a DIFFERENT provider is still worth doing: ceilings and
+# tokenizers differ (measured: the same 1,025 KB body was 1.06M tokens and
+# refused by api.justwoker.icu, but 288,753 tokens and accepted by
+# api.camel-hub.com).
+#
+# Measured on 2026-09-02 why this matters: one oversized Claude Code turn burned
+# 15 upstream attempts across 5 providers and 378 SECONDS of wall clock, most of
+# it re-sending the same payload through fresh proxies for a provider that had
+# already given its size verdict on attempt 1. Worst observed: 465 s / 23
+# attempts. The client saw only keepalive pings throughout, which is why
+# /compact appeared to "do nothing"  -  Claude Code never learned the context was
+# full, it just waited.
 _REQUEST_FATAL_MARKERS = (
     "context window is full",
     "\u8bf7\u7cbe\u7b80\u5bf9\u8bdd\u5386\u53f2",              # new-api: "please condense the conversation history"
@@ -642,9 +673,23 @@ _REQUEST_FATAL_MARKERS = (
 
 
 def _fx(key, tgt=None, default="1"):
-    """Resolve a routing flag using endpoint overrides, global settings, and defaults.
+    """Is routing-fix `key` enabled \u2014 for THIS endpoint?
 
-    Settings changes take effect without restarting the gateway.
+    Boss's correction (2026-09-02): "ye toggles endpoint settings ke andar hona
+    chahiye, na ki proxy settings ke andar \u2014 kyunki wo endpoint ki settings hai
+    na?" He is right: every one of these rules describes how a PARTICULAR
+    provider's failures should be read, so a single global switch is the wrong
+    shape. His example is the deciding one \u2014 an official/premium endpoint should
+    get *fewer* restrictions than a free relay, and a long real conversation on
+    it can legitimately repeat itself a lot.
+
+    Resolution order:
+      1. this endpoint's own `fx_flags` JSON (only non-default values are stored)
+      2. the global `settings` row, which acts as the fleet-wide default
+      3. `default` \u2014 ON, the measured-correct behaviour
+
+    Read per call: `db.get_setting` is an indexed lookup and a toggle must take
+    effect without restarting the gateway.
     """
     if isinstance(tgt, dict):
         if key in tgt and tgt.get(key) is not None and tgt.get(key) != "":
@@ -668,7 +713,18 @@ def _fx(key, tgt=None, default="1"):
 
 
 def _request_fatal(status, text, tgt=None):
-    """Return a size refusal marker so routing can advance to another provider."""
+    """Reason string when this refusal is about the REQUEST's size, else None.
+
+    Correction (measured 2026-09-02, my first version of this was wrong): a size
+    refusal is NOT hopeless across providers. The identical 1,025 KB body was
+    refused by api.justwoker.icu as "context window is full" and accepted by
+    api.camel-hub.com, which counted it as only 288,753 input tokens \u2014 a 3.6x
+    difference in tokenizer/ceiling for the same bytes. So this classifier must
+    only stop the retries that are provably pointless \u2014 another PROXY or another
+    KEY for the SAME provider, which re-sends identical bytes to the identical
+    tokenizer \u2014 and must still allow failover to the NEXT provider, which may
+    well accept it.
+    """
     if status not in (400, 413, 422):
         return None
     if not _fx("fx_size_refusal_stop", tgt):
@@ -683,8 +739,23 @@ def _request_fatal(status, text, tgt=None):
 def _match_failover(keywords, status, body_text, tgt=None):
     """Does this refusal match an operator failover rule?
 
-    Compare numeric keywords with the HTTP status so digits in request IDs
-    cannot trigger a rule. Compare text keywords with the body case-insensitively.
+    Replaces a bare `any(x in err_str for x in kws)` substring test where
+    `err_str` was the status code CONCATENATED WITH THE RESPONSE BODY. Because the
+    default rule lists are numeric ("500,501,502,503,504,524,401,403"), any digit
+    run inside the body matched them \u2014 and new-api upstreams embed a long numeric
+    request id in every error, e.g.
+
+        (request id: 202609011959144518501558268d9d65byLqCso)
+                                  ^^^^  contains "501"
+
+    Verified on the live log: 1 of 3 recorded context-full 400s contained such a
+    token, so an identical error was classified as a PROXY fault on one request
+    and an ENDPOINT fault on the next. That is exactly the "sometimes it retries,
+    sometimes it switches, and the log never says why" behaviour Boss reported \u2014
+    it was never random, it depended on the digits in the upstream's request id.
+
+    Numeric keywords are therefore matched against the HTTP STATUS ONLY;
+    non-numeric keywords are matched against the body, case-insensitively.
 
     Toggle `fx_status_only_keywords` restores the old body-wide substring match.
     """
@@ -705,9 +776,32 @@ def _match_failover(keywords, status, body_text, tgt=None):
 
 
 def _proxy_local(detail, tgt=None):
-    """Classify failures that should use the proxy retry budget.
+    """True when this failure happened in OUR transport, not at the provider.
 
-    The fx_proxy_not_endpoint flag controls this classification.
+    WAF pages, ConnectError, ReadError, ProxyError, truncated/incomplete streams
+    \u2014 these describe the exit IP we borrowed, and say nothing about whether the
+    provider is healthy. The right response is a different proxy, not a different
+    provider.
+
+    Why this matters (measured 2026-09-02): the failover ladder ended in a bare
+    `else: consecutive_5xx += 1`, so every one of these transport faults counted
+    as a strike AGAINST the endpoint. On Boss's gateway `failover_5xx_threshold`
+    is **2**, so two unlucky proxies retired a perfectly good provider \u2014 and
+    `max_retries=15` was never reached. A real trace of one large request:
+
+        att 1  justwoker  WAF via 100.97.11.41      -> strike 1
+        att 2  justwoker  502 via scrape.do         -> (matched proxy rule, ok)
+        att 3  justwoker  ConnectError via 8.211\u2026   -> strike 2 -> ABANDONED
+        att 4  gorouter   WAF \u2026                     -> strike 1
+        att 6  gorouter   ReadError \u2026               -> strike 2 -> ABANDONED
+        att 7  agentrouter                          -> 200 OK
+
+    Three providers were walked and two written off, none of which had done
+    anything wrong. That is Boss's "kabhi max retry karta hai, kabhi switch kar
+    deta hai, aur logs mein kyun nahi dikhta" \u2014 the reason was never logged
+    because the code never knew it was making a decision.
+
+    Toggle `fx_proxy_not_endpoint` turns this attribution off.
     """
     if not _fx("fx_proxy_not_endpoint", tgt):
         return False
@@ -718,7 +812,7 @@ def _proxy_local(detail, tgt=None):
 def _match_failover_detail(keywords, detail, tgt=None):
     """Same rules as _match_failover, for an internally-built retry reason.
 
-    `detail` looks like "502 via http://192.0.2.61:8888" or "ConnectError via ...".
+    `detail` looks like "502 via http://1.2.3.4:8888" or "ConnectError via ...".
     A numeric keyword must match the LEADING status token, never a digit run
     inside a proxy host/port (a proxy on port 8501 otherwise matched the rule
     "501"). Non-numeric keywords still match anywhere in the text.
@@ -800,6 +894,19 @@ def _build_upstream_headers(request, upstream_key, kind):
 def _is_waf(resp_headers, sniff=b"", status=None, tgt=None):
     """Does this response look like a WAF/bot-challenge page?
 
+    Boss pushed back on this (2026-09-02): "mera mobile IP residential hai, usme
+    Cloudflare nahi aata" \u2014 yet the log was full of `WAF via
+    http://100.97.11.41:8888`. He was right. Direct tests through that exact
+    proxy returned `application/json` 200 three times (500 B, 293 KB, 1,025 KB),
+    each with `server: cloudflare` \u2014 Cloudflare fronting the provider is normal
+    and is NOT a challenge.
+
+    The old rule was `"text/html" in content-type -> WAF`, which also catches an
+    nginx 502/413 error PAGE, a captive-portal page from a flaky phone network,
+    and any provider that returns HTML for an ordinary error. Those are transport
+    or endpoint faults, not bot challenges, so the "WAF" label buried the real
+    cause in every log row it touched.
+
     Strict rules now:
       * a known challenge fingerprint in the body -> WAF, whatever the status;
       * HTML with a 2xx status -> WAF (a JSON API answering 200 with a web page
@@ -856,6 +963,9 @@ async def reconcile_endpoint_keys(row, *, prefer_primary=False, resolve_proxy=Fa
         row["id"], keys_by_hash, time.time(), prefer_first=prefer_primary, key_revision=row["key_revision"])
     if chosen is not None:
         was_exhausted = db.clear_endpoint_exhausted(row["id"], row["key_revision"])
+        # A key-exhaustion parking (memory + DB flag) is stale the moment the
+        # operator saves/promotes/resets a key; a PROVIDER failure cooldown is not,
+        # and must survive a settings save.
         if was_exhausted or row["id"] in _EP_KEY_COOLDOWN:
             _EP_COOLDOWN.pop(row["id"], None)
             _EP_KEY_COOLDOWN.discard(row["id"])
@@ -927,6 +1037,9 @@ def _targets(s):
             # actually changed are stored; anything absent falls back to the
             # global setting. See _fx().
             "fx_flags": e.get("fx_flags", ""),
+            # Per-endpoint sampling switch: 1 forward temperature/top_p, 0 always
+            # strip, None = model-based default (see _forward_sampling).
+            "forward_sampling": e.get("forward_sampling"),
             "fx_upstream_streaming": 0 if e.get("fx_upstream_streaming") in (0, "0") else None,
             "strip_cross_resource_responses_ids": e.get("strip_cross_resource_responses_ids", 1),
             "daily_key_reset_ist": e.get("daily_key_reset_ist", "00:00"),
@@ -1132,7 +1245,69 @@ def _target_headers(request, target, key=None):
 
 
 
-def _mutate_body(body_bytes, want_stream=None, model_override=None):
+# Only these models reject sampling knobs: OpenAI's reasoning families answer
+# HTTP 400 `Unsupported parameter: 'temperature' is not supported with this model`
+# (measured on gpt-6.2-astra and gpt-6.2-sol). Deliberately NOT every "reasoning"
+# name - DeepSeek and Qwen reasoners accept temperature/top_p, so stripping there
+# would silently change their sampling. Scope: gpt-6.x-astra, gpt-6.x-sol and the
+# OpenAI o-series only.
+_OPENAI_O_SERIES_RE = re.compile(r"o[1-9](\d+)?(?![a-z0-9])", re.I)
+_GPT6_SOL_RE = re.compile(r"gpt-6(?:\.\d+)?-sol(?![a-z0-9])", re.I)
+
+_SAMPLING_KEYS = ("temperature", "top_p")
+
+
+def _model_rejects_sampling(model):
+    name = str(model or "").strip().lower()
+    if not name:
+        return False
+    if "astra" in name:
+        return True
+    if _GPT6_SOL_RE.search(name):
+        return True
+    # Compare the bare model id, ignoring any "provider/" or ":tag" decoration.
+    tail = name.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    return bool(_OPENAI_O_SERIES_RE.match(tail))
+
+
+def _forward_sampling(tgt, model):
+    """Should this request keep temperature/top_p?
+
+    Per-endpoint switch (Boss, 2026-11-30): `forward_sampling` on the endpoint row
+    is the operator's explicit decision and always wins.
+
+      1  -> forward the knobs untouched, whatever the model is called
+      0  -> always strip them, whatever the model is called
+      empty/NULL -> model-based default (gpt-6.x-astra / gpt-6.x-sol / o-series
+                    strip, everything else forwards)
+
+    The explicit switch is what makes a premium endpoint usable for a model the
+    substring rules would otherwise misjudge - and what keeps a free relay safe
+    when its model name says nothing about sampling support.
+    """
+    raw = (tgt or {}).get("forward_sampling")
+    if raw is not None:
+        text = str(raw).strip()
+        if text in ("0", "1"):
+            return text == "1"
+    return not _model_rejects_sampling(model)
+
+
+def _drop_unsupported_sampling(body, model, tgt=None):
+    """Strip temperature/top_p in place when the endpoint says so.
+
+    Returns the (possibly unchanged) dict; non-dict input is returned untouched.
+    """
+    if not isinstance(body, dict):
+        return body
+    if _forward_sampling(tgt, model):
+        return body
+    for key in _SAMPLING_KEYS:
+        body.pop(key, None)
+    return body
+
+
+def _mutate_body(body_bytes, want_stream=None, model_override=None, tgt=None):
     try:
         d = json.loads(body_bytes)
     except Exception:
@@ -1143,11 +1318,14 @@ def _mutate_body(body_bytes, want_stream=None, model_override=None):
         d["stream"] = want_stream
     if model_override:
         d["model"] = model_override
+    # The wire model is whatever this endpoint will actually send: the override when
+    # one is pinned, otherwise the model the client asked for.
+    _drop_unsupported_sampling(d, model_override or d.get("model"), tgt)
     return json.dumps(d, ensure_ascii=False).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
-# FORMAT TRANSLATION (operator, 2026-09-06)
+# FORMAT TRANSLATION (Ciel, 2026-09-06)
 #
 # Until now an endpoint could only serve clients that already spoke its dialect:
 # `_target_url` rewrote the PATH (/v1/messages -> /v1/chat/completions) and
@@ -1155,13 +1333,20 @@ def _mutate_body(body_bytes, want_stream=None, model_override=None):
 # So an Anthropic-shaped body arriving at an OpenAI-mode endpoint was rejected by
 # the upstream's own validator, and the failure looked like a routing fault.
 #
+# Why this matters here specifically (measured 2026-09-05): on api.justwoker.icu
+# the two routes are NOT equally reachable from this box  -  `/v1/chat/completions`
+# is Cloudflare-blocked (403 direct, 0/3 via free proxies, scrape.do
+# ROTATION_FAILED) while `/v1/messages` answers 200 in 1.4s with the same key.
+# Translation turns that from "this endpoint is dead for this client" into "send
+# it down the route that actually works".
+#
 # Shape rules:
 #   * The CLIENT shape is decided by the inbound path (`kind`).
 #   * The ENDPOINT shape is `tgt["mode"]`.
 #   * Translation happens only when they differ, and only when the toggle is on.
 # Toggle: fx_translate_format (GLOBAL, defaults ON)  -  the fleet can carry all
 # three client wire formats (Anthropic Messages, OpenAI Chat, OpenAI Responses)
-# through whichever native endpoint is healthy. operator explicitly removed the
+# through whichever native endpoint is healthy. Boss explicitly removed the
 # duplicate per-endpoint switch on 2026-09-12: format is a router capability,
 # unlike endpoint-specific language policy.
 # ---------------------------------------------------------------------------
@@ -1172,7 +1357,13 @@ def _tgt_kind(tgt):
 
 
 def _dialect_eligible_targets(targets, client_kind, format_translation_on=True):
-    """Order targets with the eligible primary endpoint first.
+    """Order targets for a client dialect with PRIMARY ALWAYS FIRST (Boss, 2026-09-15).
+
+    Boss's rule, in his words: "jo primary set hai wo primary rehna chahiye \u2014
+    wo open hai ya nahi usse fark nahi padta... native nahi jayega, hamesha jo
+    primary hai wo primary hai". And for the fallthrough: "primary agar fail ho
+    jaye to wo pehle anthropic wale ko try karega... lekin agar saara OpenAI
+    fail ho gaya" (then the other dialects).
 
     Hierarchy, in order:
       1. the operator's PRIMARY endpoint \u2014 first regardless of its dialect
@@ -1209,7 +1400,11 @@ def _dialect_eligible_targets(targets, client_kind, format_translation_on=True):
 def _xlate_on(client_kind, tgt):
     """Should this request be translated for THIS target?
 
-    Read the global format translation setting for every endpoint.
+    Format translation is a FLEET-WIDE switch (Boss, 2026-09-12): "vo poore
+    endpoints pe apply hona chahiye, isliye vo bahar mein rehna chahiye". A
+    client dialect is a property of the client, not of one provider, so a
+    per-endpoint override here only created two places to look when a Codex
+    request got rejected. Read from the global `settings` row only.
     """
     return (_tgt_kind(tgt) != client_kind) and db.get_setting("fx_translate_format", "1") != "0"
 
@@ -1315,6 +1510,25 @@ def _sanitize_responses_cross_resource(body_bytes):
     return json.dumps(d, ensure_ascii=False).encode("utf-8")
 
 
+def _strip_sampling_for_target(body_bytes, tgt):
+    """Final gate: no temperature/top_p for a model that refuses them.
+
+    Placed AFTER dialect translation because translate.request_to() copies
+    temperature/top_p between shapes - stripping earlier would be undone.
+    """
+    try:
+        d = json.loads(body_bytes)
+    except Exception:
+        return body_bytes
+    if not isinstance(d, dict):
+        return body_bytes
+    before = len(d)
+    _drop_unsupported_sampling(d, (tgt or {}).get("model_override") or d.get("model"), tgt)
+    if len(d) == before:
+        return body_bytes
+    return json.dumps(d, ensure_ascii=False).encode("utf-8")
+
+
 async def _prepare_request(body_bytes, client_kind, tgt, log=None):
     """Normalize the upstream dialect, then transliterate its outgoing JSON."""
     body_bytes, format_changed = _xlate_request(body_bytes, client_kind, tgt)
@@ -1329,6 +1543,7 @@ async def _prepare_request(body_bytes, client_kind, tgt, log=None):
                 note="translator transliterated Hindi locally",
                 detail="source_language=hi",
                 endpoint=tgt.get("name") or tgt.get("base") or "")
+    body_bytes = _strip_sampling_for_target(body_bytes, tgt)
     return body_bytes, format_changed, lang_changed
 
 
@@ -1802,7 +2017,7 @@ async def _consume_assemble(candidates, url, headers, body, timeout, kind,
                         return ("respond", int(refusal[:3]), "application/json", raw, refusal, used)
                     # A 2xx whose body is not a usable message is NOT a success.
                     #
-                    # Measured 2026-09-02: proxy 192.0.2.205:15182 is an open
+                    # Measured 2026-09-02: proxy 3.122.224.70:15182 is an open
                     # "echo" server  -  it answers CONNECT with 200 OK (Server: Oracle
                     # Containers for J2EE) and returns its own diagnostic text
                     # (`REMOTE_ADDR = ... REQUEST_METHOD = POST`) instead of relaying
@@ -2260,7 +2475,7 @@ async def forward(request, path):
     if "chat/completions" not in path:
         body, _thk = _strip_thinking(body)
 
-    # ---------- METHOD-PRESERVING PASSTHROUGH (operator, 2026-09-02) ----------
+    # ---------- METHOD-PRESERVING PASSTHROUGH (Ciel, 2026-09-02) ----------
     # Every upstream call site below is hardcoded to POST, because the whole
     # retry/hedge/assemble machinery was written for /v1/messages. That silently
     # broke every non-POST route: a client's `GET /v1/models` was forwarded as
@@ -2393,7 +2608,7 @@ async def forward(request, path):
     except Exception:
         client_wants_stream = "text/event-stream" in request.headers.get("accept", "")
 
-    # Client dialect: three are in the wild now (operator, 2026-09-12)  -  Codex
+    # Client dialect: three are in the wild now (Boss, 2026-09-12)  -  Codex
     # speaks ONLY /v1/responses, so a two-way guess sent its body to the wrong
     # route and every upstream answered "not implemented".
     try:
@@ -2406,8 +2621,39 @@ async def forward(request, path):
         _log_secrets.update(_target.get("keys") or [_target.get("key", "")])
         _log_secrets.add(_target.get("webshare_api_key", ""))
 
-    # Filter completion routes by dialect before building a streaming response.
-    # Informational routes are shared across dialects.
+    # ---------- DIALECT ELIGIBILITY / FAIL FAST (Ciel, 2026-09-06) ----------
+    # Boss's rule, in his words: "      OpenAI endpoint add       error
+    #       router, direct"  -  and with the translation toggle ON the
+    # router must instead "Anthropic endpoint       format translate  "
+    # send it.
+    #
+    # An endpoint can serve THIS request when either
+    #   * it already speaks the client's dialect, or
+    #   * the global `fx_translate_format` switch is on, so its body can be translated.
+    # Anything else is a GUARANTEED upstream 400. Sending it anyway is what made
+    # a misconfiguration look like a routing fault: measured on phoenix before
+    # this gate, one OpenAI-shaped request against 9 anthropic-mode endpoints
+    # burned 13 attempts / 39.6s and reported the LAST provider's `401 Invalid
+    # token`, which names neither the real cause nor the fix.
+    #
+    # So: filter first, and if nothing is left, refuse immediately with a message
+    # that says exactly which knob is wrong. Nothing has been sent upstream yet
+    # and no 200 has been committed, so the client gets a clean, instant error in
+    # milliseconds instead of a timeout  -  for a stream request too, because this
+    # runs before the StreamingResponse is built.
+    #
+    # Ordering (Boss, 2026-09-15)  -  PRIMARY ALWAYS FIRST: "jo primary set hai
+    # wo primary rehna chahiye  -  wo open hai ya nahi usse fark nahi padta...
+    # native nahi jayega, hamesha jo primary hai wo primary hai". After the
+    # primary, the remaining NATIVE-dialect endpoints are tried (his words:
+    # "primary agar fail ho jaye to wo pehle anthropic wale ko try karega"),
+    # and only when that whole dialect is exhausted do the translated
+    # endpoints serve ("lekin agar saara OpenAI fail ho gaya" -> then the rest).
+    # See _dialect_eligible_targets for the full hierarchy.
+    #
+    # Scoped to the two CHAT routes on purpose. Informational paths (v1/models,
+    # v1/props ...) are identical in both dialects, so a dialect verdict about them
+    # would be meaningless  -  and refusing them here would break the model picker.
     _p = (path or "").lower().rstrip("/")
     if targets and (_p.endswith("chat/completions") or _p.endswith("messages")
                     or _p.endswith("responses")):
@@ -2504,7 +2750,7 @@ async def forward(request, path):
                     for tgt in targets:
                         ep_streaming = _fx("fx_upstream_streaming", tgt, default="1")
                         current_model_log = tgt.get("model_override") or req_model
-                        up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"))
+                        up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"), tgt=tgt)
                         # Speak the endpoint's dialect (see FORMAT TRANSLATION above).
                         # An OpenAI-mode endpoint gets an OpenAI-shaped body and its
                         # SSE is translated back to Anthropic before the client sees
@@ -2594,8 +2840,31 @@ async def forward(request, path):
                                                 _mark_used_bad(candidates, used, "waf")
                                                 return ("retry", f"WAF via {used}", used)
                                             ct = r.headers.get("content-type", "")
-                                            # Some upstreams return JSON errors with an SSE content type.
-                                            # Classify those responses by HTTP status.
+                                            # ROOT CAUSE FIX (Ciel, 2026-09-02).
+                                            # This condition used to be
+                                            #   `if r.status_code >= 400 and "text/event-stream" not in ct:`
+                                            # which is wrong: new-api upstreams answer a
+                                            # REJECTED stream request with HTTP 400 but keep
+                                            # `content-type: text/event-stream`, while the body
+                                            # is plain JSON (verified against
+                                            # api.justwoker.icu  -  400, ct=text/event-stream,
+                                            # body {"error":{...context window is full...}}).
+                                            # So the guard was false, the JSON error fell
+                                            # through to the SSE assembler, produced no
+                                            # frames, and was reported as
+                                            #   ("retry", "incomplete via <proxy>")
+                                            # i.e. a PROXY fault. Three consequences, all of
+                                            # which Boss saw and could not explain:
+                                            #   1. the real reason never reached the log  -  the
+                                            #      note said "incomplete via ...", so no row
+                                            #      ever explained why the endpoint switched;
+                                            #   2. a healthy proxy was marked bad for someone
+                                            #      else's 400, poisoning proxy health;
+                                            #   3. the request kept retrying instead of
+                                            #      surfacing a verdict the client could act on.
+                                            # The status code is authoritative; content-type is
+                                            # only used to decide how to READ the body.
+                                            # Toggle: fx_status_over_contenttype.
                                             if r.status_code >= 400 and (
                                                     _fx("fx_status_over_contenttype", tgt)
                                                     or "text/event-stream" not in ct):
@@ -2665,8 +2934,8 @@ async def forward(request, path):
                                                 saw_stop = False
                                                 buf = b""
                                                 seen = bytearray()
-                                                # EVIDENCE FOR AN INCOMPLETE STREAM (the operator, 2026-09-05).
-                                                # Every "incomplete via <proxy>" row the operator ever saw had an
+                                                # EVIDENCE FOR AN INCOMPLETE STREAM (Ciel, 2026-09-05).
+                                                # Every "incomplete via <proxy>" row Boss ever saw had an
                                                 # EMPTY detail column (measured: 36/36 on 2026-09-04), so
                                                 # the one question that matters  -  did the upstream stop
                                                 # talking, or did it say something we threw away?  -  was
@@ -2718,7 +2987,7 @@ async def forward(request, path):
                                                 return ("error", 502, {"type":"error", "error":{
                                                     "type":"api_error",
                                                     "message":"Upstream response could not be translated safely."}}, used)
-                                            # A REFUSAL IS A COMPLETE ANSWER (operator,
+                                            # A REFUSAL IS A COMPLETE ANSWER (Ciel,
                                             # 2026-09-02). The test below used to require
                                             # `obj.get("content")` to be non-empty, but a
                                             # model declining to answer returns a valid
@@ -2941,7 +3210,7 @@ async def forward(request, path):
                             proxy_kws = [k.strip() for k in tgt.get("failover_trigger_keywords", "500,501,502,503,504,524,401,403,unauthorized").split(",") if k.strip()]
                             ep_kws = [k.strip() for k in tgt.get("endpoint_failover_keywords", "Thinking,model_not_found,invalid_api_key,new_api_error,\u9884\u6263").split(",") if k.strip()]
                             
-                            # WRITE THE EVIDENCE (operator, 2026-09-05). `detail` stays
+                            # WRITE THE EVIDENCE (Ciel, 2026-09-05). `detail` stays
                             # untouched  -  it is keyword-matched below  -  so the stream's
                             # vital signs go into the `detail` COLUMN of the log row
                             # only, which nothing classifies on. Now the row answers
@@ -3019,7 +3288,14 @@ async def forward(request, path):
                             if not _skip_backoff(detail):
                                 await _retry_backoff(attempts)
                         # finished this target (upstream-rejected or all proxies failed) -> next target
-                        # Include each provider's verdict in the final log row.
+                        # Record this provider's verdict for the FINAL row (Ciel,
+                        # 2026-09-05). Boss's complaint  -  "sab fail kyun hua, credit
+                        # to tha"  -  was unanswerable because the client-visible row
+                        # named only the LAST provider in the chain (tabitoken 403),
+                        # while the 300 seconds actually burned upstream of it left no
+                        # trace anywhere except scattered intermediate rows. One
+                        # compact chain summary makes the whole cascade readable from
+                        # the single row the dashboard shows by default.
                         #
                         # `_tgt_verdict` is set on every break path above; when the
                         # target ran out of proxies instead, say so with the attempt
@@ -3105,10 +3381,15 @@ async def forward(request, path):
                 ep_streaming = _fx("fx_upstream_streaming", tgt, default="1")
                 current_model_log = tgt.get("model_override") or req_model
                 if client_wants_stream:
-                    up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"))
+                    up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"), tgt=tgt)
                 else:
-                    up_body = _mutate_body(body, want_stream=False, model_override=tgt.get("model_override"))
-                # Adapt to the upstream endpoint's native request dialect.
+                    up_body = _mutate_body(body, want_stream=False, model_override=tgt.get("model_override"), tgt=tgt)
+                # Speak the endpoint's dialect (see FORMAT TRANSLATION above). This is
+                # the leg that matters most in practice: measured 2026-09-05,
+                # api.justwoker.icu serves /v1/messages 200 in 1.4s while its
+                # /v1/chat/completions is Cloudflare-blocked (403 direct, 0/3 via free
+                # proxies), so an OpenAI-shaped client could not reach a provider that
+                # was perfectly healthy on its other route.
                 try:
                     up_body, _xl, _lang_xl = await _prepare_request(
                         up_body, _client_kind, tgt, log=_translator_log)
@@ -3448,7 +3729,7 @@ async def forward(request, path):
         for tgt in targets:
             current_model_log = tgt.get("model_override") or req_model
             ep_streaming = _fx("fx_upstream_streaming", tgt, default="1")
-            up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"))
+            up_body = _mutate_body(body, want_stream=ep_streaming, model_override=tgt.get("model_override"), tgt=tgt)
             # Speak the endpoint's dialect (see FORMAT TRANSLATION above). `tgt_kind`
             # below is what the UPSTREAM speaks, which is exactly what the assembler
             # and the completeness guard need; the answer is translated back to the

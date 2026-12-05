@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test gpt-6-astra function tool translation and routing.
+"""Automated tests for gpt-6-astra function tools translation in AI-Gateway-v7 (Phoenix).
 
 Verifies:
 1. Anthropic -> Responses request translation with function tools.
@@ -92,7 +92,7 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
                         {
                             "type": "tool_result",
                             "tool_use_id": "call_weather_001",
-                            "content": "Sunny, 28\u00b0C",
+                            "content": "Sunny, 28°C",
                         }
                     ],
                 },
@@ -111,7 +111,7 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
 
         self.assertEqual(len(fco_items), 1)
         self.assertEqual(fco_items[0]["call_id"], "call_weather_001")
-        self.assertEqual(fco_items[0]["output"], "Sunny, 28\u00b0C")
+        self.assertEqual(fco_items[0]["output"], "Sunny, 28°C")
 
     def test_responses_response_to_anthropic(self):
         """Upstream Responses response with reasoning and function_call translates to Anthropic."""
@@ -211,7 +211,7 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
         endpoint = {
             "id": 12,
             "url": "https://agentrouter.org",
-            "api_key": "sk-" + "dummy-test-key",
+            "api_key": "sk-dummy-test-key",
             "api_mode": "anthropic_messages",  # Even if misconfigured as anthropic_messages in DB
             "model_override": "gpt-6-astra",
             "enabled": 1,
@@ -234,7 +234,7 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
         req = MagicMock()
         req.headers = {}
         headers = forwarder._target_headers(req, tgt, key=tgt["key"])
-        self.assertEqual(headers["authorization"], "Bearer " + "sk-" + "dummy-test-key")
+        self.assertEqual(headers["authorization"], "Bearer sk-dummy-test-key")
         self.assertNotIn("x-api-key", headers)
 
 
@@ -305,8 +305,8 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
             "id": 12,
             "name": "agentrouter.org",
             "base": "https://agentrouter.org",
-            "key": "sk-" + "test-key",
-            "keys": ["sk-" + "test-key"],
+            "key": "sk-test-key",
+            "keys": ["sk-test-key"],
             "mode": "responses",
             "model_override": "gpt-6-astra",
             "fx_flags": "",
@@ -350,7 +350,7 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
             "path": "/v1/messages",
             "raw_path": b"/v1/messages",
             "query_string": b"",
-            "headers": [(b"content-type", b"application/json"), (b"x-api-key", b"sk-" + b"client-key")],
+            "headers": [(b"content-type", b"application/json"), (b"x-api-key", b"sk-client-key")],
             "client": ("127.0.0.1", 12345),
             "server": ("testserver", 80),
         }
@@ -382,7 +382,7 @@ class TestGpt6AstraToolsTranslation(unittest.TestCase):
         self.assertEqual(len(captured_upstream_requests), 1)
         up_req = captured_upstream_requests[0]
         self.assertEqual(up_req["url"], "https://agentrouter.org/v1/responses")
-        self.assertEqual(up_req["headers"].get("authorization"), "Bearer " + "sk-" + "test-key")
+        self.assertEqual(up_req["headers"].get("authorization"), "Bearer sk-test-key")
         up_body = json.loads(up_req["content"].decode("utf-8"))
         self.assertEqual(up_body["model"], "gpt-6-astra")
         self.assertIn("tools", up_body)

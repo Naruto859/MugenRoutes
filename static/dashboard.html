@@ -154,6 +154,10 @@ label.fl{font-size:11.5px;font-weight:600;color:var(--ink-soft);display:block;ma
 .btn{font:inherit;font-size:14px;font-weight:650;padding:11px 18px;border-radius:12px;border:none;cursor:pointer;transition:.2s;background:linear-gradient(145deg,var(--g-500),var(--g-600));color:#fff;box-shadow:0 4px 13px rgba(31,138,86,.3);width:100%}
 .btn:active{transform:scale(.98)}.btn:disabled{opacity:.6;cursor:default}
 .btn.ghost{background:#fff;color:var(--g-700);border:1px solid var(--g-300);box-shadow:none}
+.btn.danger{background:linear-gradient(145deg,#e2594c,#c33f34);box-shadow:0 4px 13px rgba(195,63,52,.28)}
+#cfmBody{font-size:13.5px;line-height:1.6;color:var(--ink)}
+#cfmBody .cfmname{display:block;font-weight:700;margin-bottom:6px;word-break:break-all}
+#cfmBody .cfmwarn{display:block;color:#8a94a0;margin-top:8px;font-size:12.5px}
 .log{display:flex;align-items:center;gap:10px;padding:11px 12px;border-radius:11px;font-size:12.5px;margin-bottom:6px;background:#fff;border:1px solid var(--line)}
 .log .code{font-weight:740;font-family:ui-monospace,monospace;padding:2px 8px;border-radius:6px;font-size:12px;flex:none}
 .ltag{font-size:9.5px;font-weight:800;padding:2px 6px;border-radius:5px;letter-spacing:.5px;flex:none}
@@ -264,7 +268,9 @@ label.fl{font-size:11.5px;font-weight:600;color:var(--ink-soft);display:block;ma
 #txbBody>div[style*="display:flex"]{gap:7px!important}
 #txbBody .btn{font-size:11px;padding:7px 9px;min-height:32px;line-height:1.2}
 #txbBody .csel-pop{font-size:12px}
-/* Use four columns on desktop and two columns on phones. */
+/* Tuning row: 4 columns on desktop (each input full width of its cell),
+   2 columns on phones  -  the 4-across wrap made every description a tall
+   one-word-per-line column (Boss screenshot 2026-09-14). */
 #txbTuningRow{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
 @media(max-width:600px){
   #txbTuningRow{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -291,7 +297,8 @@ label.fl{font-size:11.5px;font-weight:600;color:var(--ink-soft);display:block;ma
 .pgrip:active{cursor:grabbing}
 .ppos{width:20px;height:20px;border-radius:6px;background:var(--g-100);color:var(--g-700);font-size:10.5px;font-weight:740;display:grid;place-items:center;flex:none}
 .plabel{flex:1;font-size:12px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* Keep the engine-list icon inline with its label. */
+/* Engine-list icon inline with its label  -  unsized inside .plabel it expanded
+   to the row's full height and ate the row (Boss screenshot 2026-09-14). */
 .plabel .nicon{width:13px;height:13px;display:inline-block;vertical-align:-2px;flex:none}
 .field .lbl .nicon{width:14px;height:14px;display:inline-block;vertical-align:-2px;margin-right:6px;flex:none}
 @media(max-width:600px){.ro-stat{min-width:76px}.robar .btn{flex:1 1 100%;min-width:0}.robar .csel{margin-left:0;width:100%}}
@@ -301,7 +308,7 @@ label.fl{font-size:11.5px;font-weight:600;color:var(--ink-soft);display:block;ma
    two rows rather than hugging the buttons. */
 .ep{flex-wrap:wrap;padding:11px;gap:9px 10px;align-items:flex-start}
 /* min-width:0 lets the name column actually shrink; without it a long URL like
-   provider-4.example.com/anthropic held the row at its full text width and pushed the
+   freetokenfaucet.com/anthropic held the row at its full text width and pushed the
    switch onto a line of its own. The name now ellipsises instead. */
 .ep .pi{padding-top:1px;flex:1 1 0;min-width:0}
 .ep .pi .ip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -749,10 +756,10 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <div style="font-size:11.5px;color:var(--ink-faint);margin-top:3px">Any format &#x2014; IP:PORT &#xb7; user:pass@IP:PORT &#xb7; IP:PORT:user:pass &#xb7; http://&#x2026; &#x2014; auto-detected</div>
 </div>
 <div style="text-align:center;font-size:11px;color:var(--ink-faint);margin:10px 0 6px">&#x2014; or paste / add one &#x2014;</div>
-<div class="full" style="margin-bottom:9px"><label class="fl">Bulk paste (one per line, any format)</label><textarea class="wide" id="newBulk" rows="2" placeholder="192.0.2.94:6289&#10;user:pass@192.0.2.66:5863" style="resize:vertical;font:inherit;font-size:12.5px;border:1px solid var(--line);border-radius:11px;padding:9px 12px"></textarea></div>
+<div class="full" style="margin-bottom:9px"><label class="fl">Bulk paste (one per line, any format)</label><textarea class="wide" id="newBulk" rows="2" placeholder="206.123.156.233:6289&#10;user:pass@38.154.203.95:5863" style="resize:vertical;font:inherit;font-size:12.5px;border:1px solid var(--line);border-radius:11px;padding:9px 12px"></textarea></div>
 <div class="grid2">
 <div><label class="fl">Type</label><div class="csel wide" id="newPtype" data-val="http"><button class="csel-btn">HTTP</button><div class="csel-pop"><div class="csel-opt sel" data-v="http">HTTP</div><div class="csel-opt" data-v="https">HTTPS</div><div class="csel-opt" data-v="socks5">SOCKS5</div><div class="csel-opt" data-v="socks4">SOCKS4</div></div></div></div>
-<div><label class="fl">Host / IP</label><input class="wide" id="newHost" type="text" placeholder="192.0.2.245"></div>
+<div><label class="fl">Host / IP</label><input class="wide" id="newHost" type="text" placeholder="217.181.91.60"></div>
 <div><label class="fl">Port</label><input class="wide" id="newPort" type="text" placeholder="3129"></div>
 <div><label class="fl">Username (opt)</label><input class="wide" id="newUser" type="text" placeholder="user"></div>
 <div class="full"><label class="fl">Password (opt)</label><input class="wide" id="newPass" type="password" placeholder="&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;&#x2022;"></div>
@@ -811,7 +818,7 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <div class="modalhd"><h3>Add endpoint</h3><button class="x" id="epAddX">&#xd7;</button></div>
 <div class="modalbody">
 <label class="fl">Base URL</label>
-<input class="wide" id="epUrl" type="text" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+<input class="wide" id="epUrl" type="text" placeholder="https://api.provider.com/v1" autocomplete="off" spellcheck="false">
 <div class="fhint">The same provider may be added more than once &#x2014; one entry per API key, each with its own quota.</div>
 
 <label class="fl" style="margin-top:11px">API mode</label>
@@ -837,6 +844,15 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <div class="modalbox">
 <div class="modalhd"><h3 id="epSetTitle">Endpoint settings</h3><button class="x" id="epSetX">&#xd7;</button></div>
 <div class="modalbody" id="epSetBody"></div>
+</div>
+</div>
+
+<!-- CONFIRM DIALOG (generic - used for destructive actions like endpoint removal) -->
+<div class="modal" id="cfmModal">
+<div class="modalbox" style="max-width:420px">
+<div class="modalhd"><h3 id="cfmTitle">Confirm</h3><button class="x" id="cfmX">&#xd7;</button></div>
+<div class="modalbody"><div id="cfmBody"></div></div>
+<div class="modalft"><div style="display:flex;gap:9px"><button class="btn ghost" id="cfmCancel" style="width:50%">Cancel</button><button class="btn danger" id="cfmOk" style="width:50%">Remove</button></div></div>
 </div>
 </div>
 <!-- LOGS -->
@@ -905,7 +921,7 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
   <input id="txbName" type="text" placeholder="DeepSeek">
 
   <label class="fl" style="margin-top:12px">Base URL</label>
-  <div class="fhint" style="margin:0 2px 4px">Provider base URL without /v1/messages or /chat suffix. e.g. https://provider-5.example.com/v1 or https://api.example.com/v1</div>
+  <div class="fhint" style="margin:0 2px 4px">Provider base URL without /v1/messages or /chat suffix. e.g. https://api.openai.com/v1 or https://api.example.com/v1</div>
   <input id="txbUrl" type="text" placeholder="https://api.example.com/v1">
 
   <label class="fl" style="margin-top:12px">API Key</label>
@@ -1000,7 +1016,7 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <div id="agentCustom" hidden>
   <label class="fl">API format</label>
   <div class="csel wide" id="agentSdk" data-val="openai" style="margin-bottom:8px"><button class="csel-btn" type="button">OpenAI</button><div class="csel-pop"><div class="csel-opt sel" data-v="openai">OpenAI</div><div class="csel-opt" data-v="anthropic">Anthropic</div></div></div>
-  <label class="fl">Endpoint</label><input class="wide" id="agentEp" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+  <label class="fl">Endpoint</label><input class="wide" id="agentEp" placeholder="https://api.provider.com/v1" autocomplete="off" spellcheck="false">
   <label class="fl">Model name</label><input class="wide" id="agentModel" placeholder="gpt-4o-mini" autocomplete="off" spellcheck="false">
   <label class="fl">API key</label>
   <div class="revealrow"><input id="agentKey" type="password" placeholder="sk-&#x2026;" autocomplete="off" spellcheck="false"><button class="eyebtn" id="agentKeyEye" type="button" title="Show key" aria-label="Show key" aria-pressed="false"></button></div>
@@ -1354,6 +1370,7 @@ function render(){
   const tot=ST.counts ? ST.counts.total : ST.proxies.length;
   // Proxy counter on stat card: restored to natural wrapping ("13890 / 13890")
   // so the grid column width remains equal across all three cards.
+  // Boss (2026-09-15): "proxi ka box khinch ja raha hai right side mein, pehle jaisa fix kar do".
   $('#s_px').innerHTML=enp+'<small>/ '+tot+'</small>';
   // setting inputs  -  skip "dirty" (user-modified but unsaved) fields
   $$('[data-set]').forEach(el=>{
@@ -1534,6 +1551,15 @@ function renderEndpoints(){
     catch(err){toast('Failed: '+(err.message||'error'),'bad');}
   });
   $$('#epList [data-epdel]').forEach(b=>b.onclick=async()=>{
+    const ep=ST.endpoints.find(x=>x.id==b.dataset.epdel)||{};
+    const nm=ep.name||epName(ep)||ep.url||('endpoint #'+b.dataset.epdel);
+    const ok=await confirmDialog({
+      title:'Remove endpoint?',
+      body:`<span class="cfmname">${esc(nm)}</span>Removing it takes this provider and its key out of routing immediately. Requests already in flight finish on their current endpoint.`+
+           (ST.endpoints.length<=1?'<span class="cfmwarn">This is the only endpoint left  -  once it is gone nothing can answer requests.</span>':''),
+      okText:'Remove endpoint'
+    });
+    if(!ok)return;
     try{await api('/admin/endpoint/delete',{id:+b.dataset.epdel});toast('Endpoint removed','ok');await refresh();await loadRouting();}
     catch(err){toast('Delete failed: '+(err.message||'error'),'bad');}
   });
@@ -1705,19 +1731,33 @@ $('#roReset')&&($('#roReset').onclick=()=>{
   renderRouting();
 });
 function rememberEndpoint(endpoint){
+  // Never let a response that carries no endpoint object blow up the caller: an
+  // older backend answered `{ok:true}` only, and `rememberEndpoint(result.endpoint)`
+  // threw "Cannot read properties of undefined (reading 'id')" straight into the
+  // save path, so a save that had actually landed still showed "Save failed".
+  if (!endpoint || typeof endpoint.id === 'undefined') return;
   const index = ST.endpoints.findIndex(row => row.id === endpoint.id);
-  if (index >= 0 && (ST.endpoints[index].key_revision ?? 0) <= endpoint.key_revision) {
+  if (index >= 0 && (ST.endpoints[index].key_revision ?? 0) <= (endpoint.key_revision ?? 0)) {
     ST.endpoints[index] = endpoint;
+  } else if (index < 0) {
+    ST.endpoints.push(endpoint);
   }
 }
 function openEndpointSettings(e){
-  if(!e)return;
+  // A row looked up by id can be missing (list refreshed under the click). Bail out
+  // instead of dereferencing e.id further down, which surfaced as the misleading
+  // "Cannot read properties of undefined (reading 'id')".
+  if(!e || typeof e.id === 'undefined')return;
   $('#epSetTitle').textContent='Endpoint settings';
 
   let scrapeToken = e.scrape_do_token || '';
   const webshareOn = Number(e.use_webshare_proxy) === 1;
   const webshareAutoSwitch = Number(e.webshare_auto_switch_on_key_change) === 1;
   const stripResponsesIds = Number(e.strip_cross_resource_responses_ids ?? 1) === 1;
+  // Per-endpoint temperature/top_p switch. `_effective` is what the request path will
+  // do right now; `_default` means no explicit choice is saved yet (model-based).
+  const forwardSamplingDefault = e.forward_sampling_default === true || e.forward_sampling === null;
+  const forwardSamplingOn = Number(e.forward_sampling_effective ?? e.forward_sampling ?? 1) === 1;
   let customProxies = [];
   try { customProxies = JSON.parse(e.custom_proxies || '[]'); } catch(err){}
   if (!Array.isArray(customProxies)) customProxies = [];
@@ -1761,6 +1801,11 @@ function openEndpointSettings(e){
   <label class="fl" for="esDailyKeyReset">Daily Key Reset Time (IST)</label>
   <div class="revealrow"><input id="esDailyKeyReset" type="time" value="${esc(e.daily_key_reset_ist||'00:00')}">
     <button class="chipbtn" type="button" id="esResetKeys">Reset all keys</button></div>
+</div>
+
+<div class="fsect">
+  <div class="fsect-hd">Request shape</div>
+  <div class="field"><div class="meta"><div class="lbl" id="esForwardSamplingLabel">Send temperature &amp; top_p</div><div class="desc">OFF strips <code>temperature</code> and <code>top_p</code> for every model on this endpoint - what gpt-6.x-astra, gpt-6.x-sol and the o-series need. ON forwards them untouched, whatever the model is called.${forwardSamplingDefault ? ' <b>Currently following the model default.</b>' : ''}</div></div><div class="ctrl"><button type="button" class="tg ${forwardSamplingOn?'on':''}" id="esForwardSampling" role="switch" aria-labelledby="esForwardSamplingLabel" aria-checked="${forwardSamplingOn}" style="padding:0"></button></div></div>
 </div>
 
 <div class="fsect">
@@ -1932,6 +1977,7 @@ function openEndpointSettings(e){
   async function refreshKeyStatus(){
     const request = ++keyStatusRequest;
     const result=await apiGet('/admin/endpoint/'+e.id+'/key-status');
+    if(!result || !Array.isArray(result.keys)) return;
     if(request !== keyStatusRequest || result.key_revision !== e.key_revision) return;
     primaryStatus.textContent=keyStatusLabel(result.keys[0]);
     keyList.querySelectorAll('.kyStatus').forEach(el=>{el.textContent=keyStatusLabel(result.keys[Number(el.dataset.saved)+1]);});
@@ -1940,11 +1986,19 @@ function openEndpointSettings(e){
     if (savingKeys) return;
     setKeyControlsDisabled(true);
     try{
-      const result = await api('/admin/endpoint/key-reset',{id:e.id,index,key_revision:e.key_revision});
+      const result = await api('/admin/endpoint/key-reset',{id:e.id,index,key_revision:e.key_revision}) || {};
       const previousRevision = e.key_revision;
-      e = {...e, key_revision:result.key_revision};
-      const saved = ST.endpoints.find(row => row.id === e.id);
-      if (saved?.key_revision === previousRevision) rememberEndpoint({...saved, key_revision:e.key_revision});
+      if (result.endpoint && typeof result.endpoint.id !== 'undefined') {
+        // Backend now echoes the refreshed endpoint; adopting it keeps the next
+        // Save on the current key_revision instead of a stale one (409).
+        e = result.endpoint;
+        rememberEndpoint(e);
+      } else {
+        const nextRevision = typeof result.key_revision === 'number' ? result.key_revision : previousRevision;
+        e = {...e, key_revision:nextRevision};
+        const saved = ST.endpoints.find(row => row && row.id === e.id);
+        if (saved && saved.key_revision === previousRevision) rememberEndpoint({...saved, key_revision:nextRevision});
+      }
       if (!keyList.isConnected) return;
       refreshKeyStatus().catch(()=>{});
       toast(index === undefined ? 'All key cooldowns cleared' : 'Key cooldown cleared','ok');
@@ -2021,6 +2075,15 @@ function openEndpointSettings(e){
       setKeyControlsDisabled(true);
       try{
         const r=await api('/admin/endpoint/key-primary',{id:e.id,index,key_revision:e.key_revision});
+        if (!r || !r.endpoint || typeof r.endpoint.id === 'undefined') {
+          // Never adopt a half response. Assigning an undefined endpoint here is
+          // exactly what made the very next Save throw
+          // "Cannot read properties of undefined (reading 'id')".
+          await refresh().catch(()=>{});
+          closeModal('epSetModal');
+          toast('Primary key changed. Reopen Endpoint Settings to continue.','bad');
+          return;
+        }
         rememberEndpoint(r.endpoint);
         if (!keyList.isConnected) return;
         if (r.keys_changed_again) {
@@ -2064,7 +2127,7 @@ function openEndpointSettings(e){
   function renderProxies() {
     $('#customProxyList').innerHTML = currentCustomProxies.map((p, i) => `
       <div class="pxrow">
-        <input class="pxInput" data-idx="${i}" type="text" value="${esc(p.val)}" placeholder="http://api.example.com">
+        <input class="pxInput" data-idx="${i}" type="text" value="${esc(p.val)}" placeholder="http://user:pass@proxy.example.com:8000">
         <button class="pxDel" data-idx="${i}" title="Remove this proxy">\u00d7</button>
       </div>
     `).join('') || '<div style="font-size:11px;color:var(--ink-faint);font-style:italic">No custom proxies yet.</div>';
@@ -2177,6 +2240,11 @@ function openEndpointSettings(e){
   syncWebshareControls();
   $('#esStripResponsesIds').onclick = () => {
     const toggle = $('#esStripResponsesIds');
+    toggle.setAttribute('aria-checked', String(toggle.classList.toggle('on')));
+  };
+
+  $('#esForwardSampling').onclick = () => {
+    const toggle = $('#esForwardSampling');
     toggle.setAttribute('aria-checked', String(toggle.classList.toggle('on')));
   };
 
@@ -2540,7 +2608,7 @@ function openEndpointSettings(e){
     }
   };
 
-  // Restore the built-in defaults.
+  // Reset to built-in defaults (Boss requested reset option)
   $('#txbReset').onclick = () => {
     $('#txbName').value = '';
     $('#txbUrl').value = '';
@@ -2559,7 +2627,9 @@ function openEndpointSettings(e){
   };
 
   function _txChainValue() {
-    return JSON.stringify(_txBackends.map(b => b.id));
+    // A backend row can disappear between load and save; map defensively so a
+    // missing entry cannot throw while reading `id`.
+    return JSON.stringify(_txBackends.map(b => (b && b.id != null) ? b.id : null).filter(id => id !== null));
   }
 
   // boot the section from the endpoint's saved chain (legacy = google only)
@@ -2578,6 +2648,15 @@ function openEndpointSettings(e){
   openModal('epSetModal');
   $('#esSave').onclick=async()=>{
     if (savingKeys) return;
+    if (!e || typeof e.id === 'undefined') {
+      // The modal was left holding no endpoint (e.g. a Reset/Set-primary response
+      // that carried no endpoint object). Fail loudly and reload instead of
+      // dereferencing e.id and printing a misleading "reading 'id'" error.
+      closeModal('epSetModal');
+      toast('Endpoint not loaded. Reopen Endpoint Settings.','bad');
+      await refresh().catch(()=>{});
+      return;
+    }
     const btn=$('#esSave');
     $$('#customProxyList .pxInput').forEach(el => { currentCustomProxies[+el.dataset.idx].val = el.value.trim(); });
     // Read the key inputs straight from the DOM: a value typed and saved without
@@ -2623,6 +2702,7 @@ function openEndpointSettings(e){
       webshare_auto_switch_on_key_change: $('#tgWebshareAuto').classList.contains('on') ? 1 : 0,
       webshare_api_key: $('#esWebshareApiKey').value.trim(),
       strip_cross_resource_responses_ids: $('#esStripResponsesIds').classList.contains('on') ? 1 : 0,
+      forward_sampling: ($('#esForwardSampling') && $('#esForwardSampling').classList.contains('on')) ? 1 : 0,
       extra_keys: JSON.stringify(finalExtraKeys.map(k => k.val)),
       extra_key_indices: finalExtraKeys.map(k => k.savedIndex ?? null),
       key_failover_keywords: ($('#esKeyKw') ? $('#esKeyKw').value.trim() : ''),
@@ -2631,8 +2711,8 @@ function openEndpointSettings(e){
       fx_upstream_streaming: ($('#esFxUpstreamStreaming') ? ($('#esFxUpstreamStreaming').classList.contains('on') ? 1 : 0) : (_epFx['fx_upstream_streaming'] !== '0' ? 1 : 0)),
       translation_config: _txChainValue()
     });
-    rememberEndpoint(result.endpoint);
-    if (keyList.isConnected) {
+    rememberEndpoint(result && result.endpoint);
+    if (keyList.isConnected && result && result.endpoint) {
       e = result.endpoint;
       extraKeys = JSON.parse(e.extra_keys || '[]');
       keyRows = extraKeys.map((val,savedIndex) => ({val,savedIndex}));
@@ -2959,6 +3039,36 @@ $('#logModalX').onclick=()=>closeModal('logModal');
 $('#chatModalX').onclick=()=>closeModal('chatModal');
 $('#epSetX')&&($('#epSetX').onclick=()=>closeModal('epSetModal'));
 $$('.modal').forEach(m=>m.addEventListener('click',e=>{if(e.target===m)closeModal(m.id);}));
+
+// ---- GENERIC CONFIRM DIALOG ----
+// Destructive actions (removing an endpoint) must never fire from a single
+// mis-aimed click. confirmDialog() returns a promise resolved true only when the
+// operator presses the red action button; x, Escape, backdrop and Cancel all
+// resolve false. Nothing is sent to /admin/* until the promise resolves true.
+let _cfmResolve=null;
+function confirmDialog(opts){
+  return new Promise(res=>{
+    const o=opts||{};
+    $('#cfmTitle').textContent=o.title||'Confirm';
+    $('#cfmBody').innerHTML=o.body||'';
+    const ok=$('#cfmOk');
+    ok.textContent=o.okText||'Confirm';
+    ok.className='btn danger';
+    $('#cfmCancel').textContent=o.cancelText||'Cancel';
+    _cfmResolve=res;
+    openModal('cfmModal');
+    setTimeout(()=>{try{$('#cfmCancel').focus();}catch(e){}},30);
+  });
+}
+function _cfmAnswer(v){
+  const r=_cfmResolve;_cfmResolve=null;
+  if($('#cfmModal').classList.contains('show'))closeModal('cfmModal');
+  if(r)r(v===true);
+}
+$('#cfmX').onclick=()=>_cfmAnswer(false);
+$('#cfmCancel').onclick=()=>_cfmAnswer(false);
+$('#cfmOk').onclick=()=>_cfmAnswer(true);
+_MODAL_CLEANUP['cfmModal']=()=>{const r=_cfmResolve;_cfmResolve=null;if(r)r(false);};
 // Escape closes the topmost open modal  -  previously the x or a pixel-perfect
 // backdrop click were the only ways out.
 document.addEventListener('keydown',e=>{

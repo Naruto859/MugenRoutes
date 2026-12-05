@@ -244,7 +244,7 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
                 yield frame("response.output_text.delta", {"type": "response.output_text.delta", "delta": "Partial"})
                 await asyncio.sleep(0.03)
         chunks = []
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=REPO / "scratch") as directory:
             with self.assertRaises(UpstreamStreamError):
                 async for committed, chunk in buffer_sse(Response(), SSEMonitor("responses"), 0.01, directory):
                     chunks.append((committed, chunk))
@@ -258,7 +258,7 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             async def aiter_bytes(self):
                 for offset in range(0, len(raw), 32768):
                     yield raw[offset:offset + 32768]
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=REPO / "scratch") as directory:
             output = [chunk async for committed, chunk in buffer_sse(
                 Response(), SSEMonitor("responses"), 1, directory) if committed]
             self.assertEqual(b"".join(output), raw)
@@ -269,7 +269,7 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             async def aiter_bytes(self):
                 yield frame("response.created", {"type": "response.created", "response": {"id": "cut"}})
                 raise httpx.RemoteProtocolError("upstream disconnected")
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=REPO / "scratch") as directory:
             with self.assertRaises(UpstreamStreamError) as raised:
                 async for _ in buffer_sse(Response(), SSEMonitor("responses"), 1, directory):
                     pass
@@ -843,7 +843,7 @@ class RelayRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 class PersistenceAndApiTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
+        self.directory = tempfile.TemporaryDirectory(dir=REPO / "scratch")
         self.path = Path(self.directory.name) / "data.db"
         self.connection = sqlite3.connect(self.path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row

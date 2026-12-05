@@ -1,6 +1,10 @@
 """Seed the gateway DB with endpoint, key, and the proxy list.
 
-Set the initial credentials in the shell environment before running seed.py.
+Run from /root/ai-gateway. Pass the key/endpoint via env so nothing secret is
+hard-coded in source:
+
+    GATEWAY_KEY=sk-xxx python3 seed.py
+    GATEWAY_KEY=sk-xxx GATEWAY_ENDPOINT=https://agentrouter.org python3 seed.py
 """
 import os
 from app import db
@@ -8,15 +12,14 @@ from app.proxy_urls import validate_proxy_url
 
 
 def main():
-    endpoint = os.environ.get("GATEWAY_ENDPOINT", "")
+    endpoint = os.environ.get("GATEWAY_ENDPOINT", "https://agentrouter.org")
     key = os.environ.get("GATEWAY_KEY", "")
     admin = os.environ.get("ADMIN_PASSWORD", "")
 
     db.conn()
     if admin:
         db.update_settings({"admin_password": admin})
-    if endpoint:
-        db.set_setting("endpoint", endpoint)
+    db.set_setting("endpoint", endpoint)
     if key:
         db.set_setting("gateway_key", key)
         db.set_setting("upstream_key", key)
@@ -52,15 +55,15 @@ def main():
     print(f"total proxies in db = {len(db.list_proxies())}")
 
     # Auto-pin whitelisted proxy (agentrouter requires a stable exit IP)
-    pin_ip = os.environ.get("DEDICATED_PROXY_IP", "")
+    pin_ip = os.environ.get("DEDICATED_PROXY_IP", "45.3.46.48")
     if pin_ip:
         for p in db.list_proxies():
             if pin_ip in p["url"]:
                 db.set_setting("dedicated_proxy_id", str(p["id"]))
-                print(f"pinned proxy id={p['id']}")
+                print(f"pinned proxy id={p['id']} ({pin_ip})")
                 break
         else:
-            print("WARNING: configured proxy address not found in pool")
+            print(f"WARNING: whitelisted proxy {pin_ip} not found in pool")
 
 
 if __name__ == "__main__":

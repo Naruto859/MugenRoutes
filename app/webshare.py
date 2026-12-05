@@ -63,7 +63,7 @@ def _exit_ip(candidate):
 
 
 def _legacy_material(tgt):
-    """Read the legacy encrypted inventory and provider credentials."""
+    """Read Ciel's existing encrypted inventory without changing its key/cache."""
     if not enabled(tgt.get("use_webshare_proxy")) or tgt.get("webshare_api_key"):
         return "", []
     token = ""

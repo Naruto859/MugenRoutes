@@ -1,4 +1,4 @@
-"""OpenAI \u21c4 Anthropic wire-format translation.
+"""OpenAI ⇄ Anthropic wire-format translation.
 
 Why this exists
 ---------------
@@ -6,7 +6,7 @@ The gateway can front two kinds of upstream: providers that speak Anthropic's
 ``/v1/messages`` and providers that speak OpenAI's ``/v1/chat/completions``.
 Until now it only rewrote the URL (``_target_url``) and forwarded the body
 verbatim, so a client speaking one dialect could only ever reach an endpoint of
-the same dialect \u2014 a mismatch produced an upstream 400 that looked like a
+the same dialect — a mismatch produced an upstream 400 that looked like a
 routing fault.
 
 This module translates the *bodies* in both directions, for non-streaming
@@ -16,8 +16,8 @@ responses and for SSE streams, so any client can reach any endpoint:
     ------------------------------------------------------------------
     anthropic           anthropic           unchanged (no translation)
     openai              openai              unchanged (no translation)
-    anthropic           openai              request \u2192OAI, response \u2192Anthropic
-    openai              anthropic           request \u2192Anthropic, response \u2192OAI
+    anthropic           openai              request →OAI, response →Anthropic
+    openai              anthropic           request →Anthropic, response →OAI
 
 Design rules
 ------------
@@ -25,13 +25,13 @@ Design rules
    field that has a counterpart is mapped; fields with no counterpart are
    dropped deliberately (documented inline) rather than passed through, because
    an unknown field is a 400 on a strict upstream.
-2. **Tool calls are the hard part and are fully supported** \u2014 both the
+2. **Tool calls are the hard part and are fully supported** — both the
    assistant's tool *requests* and the user's tool *results*, in history as
    well as in a live stream. Anything less breaks agentic clients on turn two.
-3. **Never invent an id.** Anthropic ``tool_use.id`` \u21c4 OpenAI
+3. **Never invent an id.** Anthropic ``tool_use.id`` ⇄ OpenAI
    ``tool_call.id`` are carried across verbatim; a fabricated id produces the
    duplicate/orphan ``tool_use`` 400s that are impossible to debug later.
-4. **Stream translation is stateful but allocation-light** \u2014 the incremental
+4. **Stream translation is stateful but allocation-light** — the incremental
    translators are small classes fed one SSE event at a time, emitting zero or
    more output events, so the relay stays streaming (no buffering the whole
    answer).
@@ -65,6 +65,12 @@ _OAI_HINTS = ("chat/completions", "completions")
 
 def detect_client_shape(path: str, body: Optional[dict] = None) -> str:
     """Return 'anthropic', 'openai' or 'responses' for the INBOUND request.
+
+    Three dialects are in the wild, not two (Ciel, 2026-09-12): Codex CLI
+    dropped the chat wire protocol entirely and now speaks only the OpenAI
+    *Responses* API (``POST /v1/responses``), so a gateway that knows just
+    ``/v1/messages`` and ``/v1/chat/completions`` forwards that body verbatim
+    and every upstream answers "not implemented".
 
     The path is authoritative (``v1/messages`` / ``v1/chat/completions`` /
     ``v1/responses``); the body is only consulted when the path is ambiguous,
@@ -157,7 +163,7 @@ def _as_text(content: Any) -> str:
 
 
 def _oai_image_to_anthropic(url_obj: dict) -> Optional[dict]:
-    """OpenAI ``image_url`` block \u2192 Anthropic ``image`` block.
+    """OpenAI ``image_url`` block → Anthropic ``image`` block.
 
     Handles both a data URL (``data:image/png;base64,AAAA``) and a plain http
     URL; Anthropic accepts the latter as ``source.type = "url"``.
@@ -213,7 +219,7 @@ _STOP_TO_FINISH = {
 
 
 # --------------------------------------------------------------------------
-# REQUEST: OpenAI -> Anthropic
+# REQUEST: OpenAI → Anthropic
 # --------------------------------------------------------------------------
 
 def _require_single_chat_choice(body):
@@ -226,8 +232,8 @@ def oai_request_to_anthropic(body: dict) -> dict:
 
     Notable mappings:
       * ``role: "system"`` messages are hoisted into the top-level ``system``.
-      * ``assistant.tool_calls`` \u2192 ``tool_use`` content blocks.
-      * ``role: "tool"`` messages \u2192 ``tool_result`` blocks, merged into a
+      * ``assistant.tool_calls`` → ``tool_use`` content blocks.
+      * ``role: "tool"`` messages → ``tool_result`` blocks, merged into a
         single user turn when consecutive (Anthropic requires that).
       * ``max_tokens`` is REQUIRED by Anthropic; OpenAI's is optional, so a
         default is supplied rather than sending an invalid request.
@@ -379,7 +385,7 @@ def oai_request_to_anthropic(body: dict) -> dict:
 
 
 # --------------------------------------------------------------------------
-# REQUEST: Anthropic -> OpenAI
+# REQUEST: Anthropic → OpenAI
 # --------------------------------------------------------------------------
 
 def anthropic_request_to_oai(body: dict) -> dict:
@@ -508,7 +514,7 @@ def anthropic_request_to_oai(body: dict) -> dict:
 # --------------------------------------------------------------------------
 
 def oai_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
-    """OpenAI completion object \u2192 Anthropic Message object."""
+    """OpenAI completion object → Anthropic Message object."""
     choices = resp.get("choices") or []
     choice = choices[0] if choices else {}
     msg = choice.get("message") or {}
@@ -553,7 +559,7 @@ def oai_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
 
 
 def anthropic_response_to_oai(msg: dict, *, model: str = "") -> dict:
-    """Anthropic Message object \u2192 OpenAI completion object."""
+    """Anthropic Message object → OpenAI completion object."""
     text_parts: List[str] = []
     tool_calls: List[Dict[str, Any]] = []
     for b in msg.get("content") or []:
@@ -603,7 +609,7 @@ def _sse(event: Optional[str], data: Any) -> bytes:
 
 
 class AnthropicToOaiStream:
-    """Anthropic SSE \u2192 OpenAI SSE (``chat.completion.chunk`` frames).
+    """Anthropic SSE → OpenAI SSE (``chat.completion.chunk`` frames).
 
     Fed one ``(event, data)`` pair at a time; returns a list of output frames
     (already SSE-encoded bytes). Emits the OpenAI role-priming chunk first,
@@ -694,7 +700,7 @@ class AnthropicToOaiStream:
                 out.append(self._chunk({"tool_calls": [{
                     "index": oi, "function": {"arguments": d.get("partial_json") or ""},
                 }]}))
-            # 'thinking_delta' has no OpenAI counterpart  -  dropped.
+            # 'thinking_delta' has no OpenAI counterpart — dropped.
             return out
 
         if t == "message_delta":
@@ -746,7 +752,7 @@ class AnthropicToOaiStream:
 
 
 class OaiToAnthropicStream:
-    """OpenAI SSE \u2192 Anthropic SSE.
+    """OpenAI SSE → Anthropic SSE.
 
     Emits a spec-valid Anthropic event sequence: ``message_start``,
     per-block ``content_block_start`` / ``_delta`` / ``_stop``,
@@ -932,10 +938,13 @@ def iter_sse_frames(buf: bytes, *, max_frame_bytes=None) -> Tuple[List[Tuple[Opt
 # ==========================================================================
 # OpenAI RESPONSES dialect (``POST /v1/responses``)
 #
-# Adapt Responses payloads before sending them to Chat or Messages endpoints.
+# The third dialect on the wire. Codex CLI 0.140+ removed `wire_api = "chat"`
+# entirely, so a Codex client can ONLY speak this shape; forwarding it verbatim
+# to a chat/messages provider yields `500 not implemented` (measured against
+# justwoker + kktoken, 2026-09-06) or a 200 with zero bytes (camel-hub).
 #
-# Everything here is a pure structural mapping. Protocol-owned bytes  -
-# `call_id`, tool names, the `arguments` JSON string, image data URLs  -  are
+# Everything here is a pure structural mapping. Protocol-owned bytes —
+# `call_id`, tool names, the `arguments` JSON string, image data URLs — are
 # copied through EXACTLY, never re-serialised through a parse/dump round trip
 # when they arrive as strings, because a client that pairs a tool result by
 # id must still find that id afterwards.
@@ -969,7 +978,7 @@ def _resp_text_from_content(content: Any) -> str:
 def _args_to_string(args: Any) -> str:
     """A Responses ``arguments`` field is always a JSON *string*.
 
-    A string arrives byte-exact and is returned byte-exact \u2014 re-encoding it
+    A string arrives byte-exact and is returned byte-exact — re-encoding it
     would reorder keys and change whitespace, which is exactly the kind of
     silent mutation that breaks a client diffing its own tool call.
     """
@@ -994,7 +1003,7 @@ def _args_to_dict(args: Any) -> Dict[str, Any]:
 
 
 def _resp_image_to_oai(item: dict) -> Optional[dict]:
-    """Responses ``input_image`` \u2192 OpenAI ``image_url`` block."""
+    """Responses ``input_image`` → OpenAI ``image_url`` block."""
     url = item.get("image_url") or item.get("url")
     if isinstance(url, dict):
         url = url.get("url")
@@ -1010,7 +1019,7 @@ def _resp_image_to_oai(item: dict) -> Optional[dict]:
 
 
 def responses_request_to_oai(body: dict) -> dict:
-    """Responses request \u2192 OpenAI chat-completions request."""
+    """Responses request → OpenAI chat-completions request."""
     out: Dict[str, Any] = {}
     if body.get("previous_response_id") or body.get("conversation"):
         raise ValueError("Stateful Responses history requires a native Responses endpoint")
@@ -1167,7 +1176,7 @@ def responses_request_to_oai(body: dict) -> dict:
     #     (multi_agent_v1 -> spawn_agent/send_input/...). Dropping the whole
     #     namespace silently removes those capabilities, so FLATTEN: emit each
     #     nested function tool, discard the container itself.
-    #   - `custom` (freeform/grammar) tools become ordinary function tools  -
+    #   - `custom` (freeform/grammar) tools become ordinary function tools —
     #     the model sees the description; the grammar is not executable by a
     #     non-OpenAI upstream anyway.
     #   - provider-executed tools (web_search, image_generation, mcp, ...) have
@@ -1236,7 +1245,7 @@ def responses_request_to_oai(body: dict) -> dict:
 
 
 def oai_request_to_responses(body: dict) -> dict:
-    """OpenAI chat-completions request \u2192 Responses request."""
+    """OpenAI chat-completions request → Responses request."""
     out: Dict[str, Any] = {}
     if body.get("model"):
         out["model"] = body["model"]
@@ -1354,9 +1363,9 @@ def oai_request_to_responses(body: dict) -> dict:
 
 
 def anthropic_request_to_responses(body: dict) -> dict:
-    """Anthropic messages request \u2192 Responses request (via the chat shape).
+    """Anthropic messages request → Responses request (via the chat shape).
 
-    Composed deliberately: the Anthropic\u2192chat mapping already handles
+    Composed deliberately: the Anthropic→chat mapping already handles
     tool_result merging, image sources and system hoisting, and composing
     keeps one source of truth per concept instead of two near-copies that
     drift.
@@ -1365,12 +1374,12 @@ def anthropic_request_to_responses(body: dict) -> dict:
 
 
 def responses_request_to_anthropic(body: dict) -> dict:
-    """Responses request \u2192 Anthropic messages request (via the chat shape)."""
+    """Responses request → Anthropic messages request (via the chat shape)."""
     return oai_request_to_anthropic(responses_request_to_oai(body))
 
 
 def oai_response_to_responses(resp: dict, *, model: str = "") -> dict:
-    """OpenAI completion object \u2192 Responses response object."""
+    """OpenAI completion object → Responses response object."""
     choices = resp.get("choices") or []
     choice = choices[0] if choices else {}
     msg = choice.get("message") or {}
@@ -1415,7 +1424,7 @@ def oai_response_to_responses(resp: dict, *, model: str = "") -> dict:
 
 
 def anthropic_response_to_responses(msg: dict, *, model: str = "") -> dict:
-    """Anthropic Message object \u2192 Responses response object."""
+    """Anthropic Message object → Responses response object."""
     output: List[Dict[str, Any]] = []
     text_parts: List[str] = []
     calls: List[Dict[str, Any]] = []
@@ -1486,7 +1495,7 @@ def _responses_output_to_parts(resp: dict) -> Tuple[str, List[Dict[str, Any]], s
 
 
 def responses_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
-    """Responses response object \u2192 Anthropic Message object."""
+    """Responses response object → Anthropic Message object."""
     if resp.get("status") in ("failed", "cancelled") or resp.get("error"):
         err = resp.get("error") or {}
         msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -1513,7 +1522,7 @@ def responses_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
 
 
 def responses_response_to_oai(resp: dict, *, model: str = "") -> dict:
-    """Responses response object \u2192 OpenAI completion object."""
+    """Responses response object → OpenAI completion object."""
     if resp.get("status") in ("failed", "cancelled") or resp.get("error"):
         err = resp.get("error") or {}
         msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -1572,7 +1581,7 @@ def _check_dialect(name: str, value: str) -> str:
 def request_to(src: str, dst: str, body: dict) -> dict:
     """Translate a REQUEST body from dialect ``src`` to dialect ``dst``.
 
-    Identity is a passthrough that returns the SAME object \u2014 never a
+    Identity is a passthrough that returns the SAME object — never a
     re-serialised copy, so a same-dialect request keeps its bytes exactly.
     """
     _check_dialect("source", src)
@@ -1657,13 +1666,13 @@ class _ChainStream:
 
 
 class OaiToResponsesStream:
-    """OpenAI SSE (``chat.completion.chunk``) \u2192 Responses SSE.
+    """OpenAI SSE (``chat.completion.chunk``) → Responses SSE.
 
     Emits the event sequence a Responses client validates: ``response.created``,
     ``response.output_item.added`` for the assistant message, text deltas,
     ``response.output_text.done``, ``function_call`` items with their argument
     deltas, and a terminal ``response.completed`` carrying the assembled output
-    plus usage. Every event gets a monotonic ``sequence_number`` \u2014 Codex-style
+    plus usage. Every event gets a monotonic ``sequence_number`` — Codex-style
     clients check it.
     """
 
@@ -1873,7 +1882,7 @@ class OaiToResponsesStream:
 
 
 class ResponsesToOaiStream:
-    """Responses SSE \u2192 OpenAI SSE (``chat.completion.chunk`` frames)."""
+    """Responses SSE → OpenAI SSE (``chat.completion.chunk`` frames)."""
 
     def __init__(self, model: str = ""):
         self.model = model
@@ -2035,7 +2044,7 @@ class ResponsesToOaiStream:
 
 
 def stream_translator(src: str, dst: str, *, model: str = ""):
-    """Return a stream translator object for ``src`` \u2192 ``dst``.
+    """Return a stream translator object for ``src`` → ``dst``.
 
     The object exposes ``feed(event, data) -> [bytes]`` and
     ``finalize() -> [bytes]``, matching the two existing translators, so the

@@ -12,7 +12,7 @@ log = logging.getLogger("gateway.hedger")
 # Race outcome side-channel.
 #
 # The hedger races N proxies and knows exactly which one won the CONNECT and
-# which ones failed outright  -  but that knowledge used to die here. The caller
+# which ones failed outright — but that knowledge used to die here. The caller
 # (forwarder) therefore attributed every success/failure to `candidates[0]`,
 # so a fast proxy could be marked bad for a slow one's failure and the pool's
 # health data slowly became fiction.
@@ -23,7 +23,7 @@ log = logging.getLogger("gateway.hedger")
 # disconnects mid-race cannot leak memory.
 # ---------------------------------------------------------------------------
 _OUTCOMES = {}
-_OUTCOME_TTL = 600  # seconds; generous  -  a slow generation still finishes first
+_OUTCOME_TTL = 600  # seconds; generous — a slow generation still finishes first
 
 
 def _record_outcome(token, winner, failed):
@@ -59,7 +59,7 @@ async def test_proxy(proxy_url, target_host, target_port):
     """Attempt to establish a TCP tunnel through the proxy.
 
     Returns (reader, writer, proxy_url) on success, or ("__failed__", proxy_url)
-    on a definite failure. Losing the race is NOT a failure \u2014 those tasks are
+    on a definite failure. Losing the race is NOT a failure — those tasks are
     cancelled and never report, so a merely-slower proxy keeps its good record.
     """
     parsed = urllib.parse.urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
@@ -72,9 +72,9 @@ async def test_proxy(proxy_url, target_host, target_port):
     writer = None
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(proxy_host, proxy_port), timeout=timeout_sec)
-        # Apply TCP keepalive to the hedger's own connection to the proxy.
+        # TCP keepalive on the hedger's OWN socket to the proxy (Ciel, 2026-09-05).
         #
-        # forwarder._keepalive_opts() only reaches the socket httpx opens  -  and when
+        # forwarder._keepalive_opts() only reaches the socket httpx opens — and when
         # more than one proxy is raced, that socket goes to 127.0.0.1:<hedger>, i.e.
         # loopback, which never idles out. The leg that CAN be idle-dropped is this
         # one, and it had no keepalive at all: while a model "thinks" for a minute

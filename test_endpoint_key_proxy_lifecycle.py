@@ -108,6 +108,9 @@ def test_save_and_promote_reconcile_keys(gateway):
     fresh = "fixture-new"
     exhaust(eid, SPARE)
     save(gateway, eid, extra_keys=json.dumps([SPARE, fresh]))
+    # A spare-only edit deliberately leaves key selection untouched: the spare that
+    # is still healthy (the freshly added one) becomes the active key, and other
+    # keys keep their own cooldowns.
     assert [state["active"] for state in key_status(gateway, eid)] == [False, False, True]
     assert eid not in forwarder._EP_COOLDOWN
     db.reset_endpoint_keys(eid, webshare.key_fingerprint(SPARE))

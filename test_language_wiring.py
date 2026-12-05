@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from starlette.requests import Request
 
-
+sys.path.insert(0, "/root/gw-preview/repo")
 from app import forwarder as F
 
 
@@ -46,7 +46,7 @@ def make_request(path, body):
 class PrepareRequestTests(unittest.TestCase):
     def test_toggle_off_keeps_language_body_exact(self):
         tgt = {"mode": "anthropic", "fx_flags": '{"fx_translate_language":"0"}'}
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report", side_effect=fake_translate) as tr:
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
         self.assertEqual(out, body)
@@ -56,7 +56,7 @@ class PrepareRequestTests(unittest.TestCase):
 
     def test_toggle_on_translates_when_wire_format_already_matches(self):
         tgt = {"mode": "anthropic", "fx_flags": '{"fx_translate_language":"1"}'}
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report", side_effect=fake_translate) as tr:
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
         self.assertTrue(lang)
@@ -71,7 +71,7 @@ class PrepareRequestTests(unittest.TestCase):
             "custom_proxies": '["http://first", "http://preferred"]',
             "proxy_priority": '["custom_1", "custom_0"]',
         }
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report",
                           side_effect=fake_translate) as tr:
             asyncio.run(F._prepare_request(body, "anthropic", tgt))
@@ -83,7 +83,7 @@ class PrepareRequestTests(unittest.TestCase):
 
     def test_global_off_endpoint_absent_does_not_translate(self):
         tgt = {"mode": "anthropic", "fx_flags": ""}
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report", side_effect=fake_translate) as tr, \
              patch.object(F.db, "get_setting", side_effect=lambda key, default="": "0" if key == "fx_translate_language" else default):
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
@@ -93,7 +93,7 @@ class PrepareRequestTests(unittest.TestCase):
 
     def test_global_on_endpoint_absent_translates(self):
         tgt = {"mode": "anthropic", "fx_flags": ""}
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report", side_effect=fake_translate), \
              patch.object(F.db, "get_setting", side_effect=lambda key, default="": "1" if key == "fx_translate_language" else default):
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
@@ -101,7 +101,7 @@ class PrepareRequestTests(unittest.TestCase):
 
     def test_endpoint_off_overrides_global_on(self):
         tgt = {"mode": "anthropic", "fx_flags": '{"fx_translate_language":"0"}'}
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report", side_effect=fake_translate) as tr, \
              patch.object(F.db, "get_setting", return_value="1"):
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
@@ -110,7 +110,7 @@ class PrepareRequestTests(unittest.TestCase):
 
     def test_endpoint_on_overrides_global_off(self):
         tgt = {"mode": "anthropic", "fx_flags": '{"fx_translate_language":"1"}'}
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         with patch.object(F.language_translate, "translate_request_report", side_effect=fake_translate), \
              patch.object(F.db, "get_setting", return_value="0"):
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
@@ -155,7 +155,7 @@ class PrepareRequestTests(unittest.TestCase):
              patch.object(F.db, "add_log"), \
              patch.object(F.db, "get_setting", side_effect=lambda key, default="": default):
             result = asyncio.run(F.test_endpoint(
-                "https://agentrouter.org", "anthropic", "key", "model", "\u0928\u092e\u0938\u094d\u0924\u0947"))
+                "https://agentrouter.org", "anthropic", "key", "model", "नमस्ते"))
         self.assertTrue(result["ok"])
         sent = json.loads(captured["content"])
         self.assertEqual(sent["messages"][0]["content"], "translated English")
@@ -168,7 +168,7 @@ class PrepareRequestTests(unittest.TestCase):
             "custom_proxies": "not-json",
             "proxy_priority": "[]",
         }
-        body = '{"messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}'.encode()
+        body = '{"messages":[{"role":"user","content":"नमस्ते"}]}'.encode()
         logs = []
         with patch.object(F.language_translate, "translate_request_report") as tr:
             with self.assertRaises(F.language_translate.LanguageTranslationError) as raised:
@@ -199,7 +199,7 @@ class PrepareRequestTests(unittest.TestCase):
              patch.object(F.db, "get_setting",
                           side_effect=lambda key, default="": default):
             result = asyncio.run(F.test_endpoint(
-                "https://diagnostic.invalid", "anthropic", "key", "model", "\u0928\u092e\u0938\u094d\u0924\u0947"))
+                "https://diagnostic.invalid", "anthropic", "key", "model", "नमस्ते"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], 503)
         self.assertEqual(result["attempts"], 0)
@@ -226,7 +226,7 @@ class PrepareRequestTests(unittest.TestCase):
              patch.object(F.db, "get_setting",
                           side_effect=lambda key, default="": default):
             result = asyncio.run(F.test_endpoint(
-                "https://diagnostic.invalid", "anthropic", "key", "model", "\u0928\u092e\u0938\u094d\u0924\u0947"))
+                "https://diagnostic.invalid", "anthropic", "key", "model", "नमस्ते"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], 503)
         self.assertEqual(result["attempts"], 0)
@@ -245,7 +245,7 @@ class PrepareRequestTests(unittest.TestCase):
         }
         body = json.dumps({
             "model": "model", "stream": stream,
-            "messages": [{"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947"}],
+            "messages": [{"role": "user", "content": "नमस्ते"}],
         }, ensure_ascii=False).encode()
         settings = {
             "require_client_key": "0", "max_retries": "1",
@@ -335,7 +335,7 @@ class PrepareRequestTests(unittest.TestCase):
         tgt = {"mode": "openai", "fx_flags":
                '{"fx_translate_language":"1","fx_translate_format":"1"}'}
         body = json.dumps({"model":"x","max_tokens":20,
-                           "messages":[{"role":"user","content":"\u0928\u092e\u0938\u094d\u0924\u0947"}]}).encode()
+                           "messages":[{"role":"user","content":"नमस्ते"}]}).encode()
         observed = {}
 
         async def assert_format_already_applied(translated_body, kind, **_kwargs):
@@ -357,7 +357,7 @@ class PrepareRequestTests(unittest.TestCase):
         self.assertEqual(observed["kind"], "openai")
         self.assertTrue(lang)
         self.assertTrue(fmt)
-        self.assertEqual(data["messages"][0]["content"], "\u0928\u092e\u0938\u094d\u0924\u0947")
+        self.assertEqual(data["messages"][0]["content"], "नमस्ते")
         # The wire translator intentionally drops unknown top-level fields; the
         # translated content itself is what must survive composition.
 
@@ -451,7 +451,7 @@ class PrepareRequestTests(unittest.TestCase):
         tgt = {"mode": "responses", "fx_flags":
                '{"fx_translate_language":"1","fx_translate_format":"1"}'}
         body = json.dumps({"model": "x", "max_tokens": 20,
-                           "messages": [{"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947"}]},
+                           "messages": [{"role": "user", "content": "नमस्ते"}]},
                           ensure_ascii=False).encode()
         calls = []
 
@@ -470,7 +470,7 @@ class PrepareRequestTests(unittest.TestCase):
             out, fmt, lang = asyncio.run(F._prepare_request(body, "anthropic", tgt))
         self.assertTrue(fmt)
         self.assertTrue(lang)
-        self.assertIn("\u0928\u092e\u0938\u094d\u0924\u0947", calls)
+        self.assertIn("नमस्ते", calls)
         self.assertEqual(json.loads(out)["input"][0]["content"][0]["text"], "Hello")
 
     def test_openai_request_formats_to_anthropic_before_language_translation(self):
@@ -478,14 +478,14 @@ class PrepareRequestTests(unittest.TestCase):
                '{"fx_translate_language":"1"}'}
         body = json.dumps({"model": "x", "max_tokens": 20,
                            "messages": [
-                               {"role": "system", "content": "\u0928\u093f\u092f\u092e \u092e\u093e\u0928\u094b"},
-                               {"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947"},
+                               {"role": "system", "content": "नियम मानो"},
+                               {"role": "user", "content": "नमस्ते"},
                            ]}, ensure_ascii=False).encode()
 
         async def assert_anthropic_shape(translated_body, kind, **_kwargs):
             data = json.loads(translated_body)
             self.assertEqual(kind, "anthropic")
-            self.assertEqual(data.get("system"), "\u0928\u093f\u092f\u092e \u092e\u093e\u0928\u094b")
+            self.assertEqual(data.get("system"), "नियम मानो")
             self.assertFalse(any(m.get("role") == "system" for m in data["messages"]))
             return await fake_translate(translated_body, kind)
 
