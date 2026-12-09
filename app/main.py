@@ -9,7 +9,7 @@ import logging
 import hmac
 from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
-from . import db, proxy_pool, forwarder, agent, github_fetcher, hedger, webshare
+from . import db, proxy_pool, forwarder, agent, github_fetcher, hedger, webshare, admin_cache
 from .proxy_urls import ProxyConfigurationError, is_webshare_proxy, validate_custom_proxies, validate_proxy_url
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,6 +17,16 @@ STATIC = os.path.join(BASE, "static")
 log = logging.getLogger("gateway")
 
 app = FastAPI(title="AI Gateway", docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def _admin_write_invalidates_cache(request: Request, call_next):
+    """Any mutating admin call drops the cached reads, so saves appear immediately."""
+    response = await call_next(request)
+    if request.method not in ("GET", "HEAD", "OPTIONS") and \
+            request.url.path.startswith("/admin"):
+        admin_cache.invalidate()
+    return response
 
 
 async def _auto_health_loop():
@@ -65,9 +75,34 @@ _PROXY_RE = re.compile(r"^(?:(?:https?|socks[45]h?)://)?(?:[^:@/\s]+:[^@/\s]+@)?
 _SCHEME = {"http": "http", "https": "https", "socks5": "socks5", "socks4": "socks4"}
 
 
+def _admin_env_password():
+    """ADMIN_PASSWORD from the environment, or '' when the DB digest is authoritative."""
+    return (os.environ.get("ADMIN_PASSWORD") or "").strip()
+
+
+def _admin_password_ok(supplied):
+    """Timing-safe check against the env var (preferred), the digest, or a legacy row.
+
+    The env var wins because that is how a host configures this now. The digest is
+    what the settings table holds. A plaintext ``admin_password`` row is only ever
+    present on an install that predates the digest (or a test that sets it), so it
+    is still honoured for compatibility -- the new code never writes one.
+    """
+    supplied = str(supplied or "")
+    if not supplied:
+        return False
+    env_pw = _admin_env_password()
+    if env_pw:
+        return hmac.compare_digest(supplied.encode(), env_pw.encode())
+    digest = db.admin_password_digest()
+    if digest and hmac.compare_digest(db._hash_password(supplied).encode(), digest.encode()):
+        return True
+    legacy = str(db.get_setting("admin_password", "") or "")
+    return bool(legacy) and hmac.compare_digest(supplied.encode(), legacy.encode())
+
+
 def _require_admin(token):
-    pw = db.get_setting("admin_password", "")
-    if not str(pw or "").strip() or not hmac.compare_digest(str(token or "").encode(), str(pw).encode()):
+    if not _admin_password_ok(token):
         raise HTTPException(status_code=401, detail="bad admin token")
 
 
@@ -82,6 +117,8 @@ def _mask_secret(val):
 
 # Settings keys that hold raw secrets and must never leave the process.
 _SECRET_SETTING_KEYS = {"gateway_key", "upstream_key", "admin_password",
+                        # digest only, but still never shipped to a browser
+                        "admin_password_sha256",
                         "webshare_api_key", "webshare_pool_cache",
                         # holds the embedded-agent custom-brain api_key in cleartext;
                         # a masked view is shipped separately under `agent_brain`.
@@ -347,11 +384,10 @@ async def login(payload: dict, request: Request):
         raise HTTPException(
             status_code=429,
             detail="too many failed attempts, try again later")
-    pw = db.get_setting("admin_password", "")
     supplied = payload.get("password", "") if isinstance(payload, dict) else ""
-    # timing-safe compare; an unset password still permits first-run login
-    ok = bool(pw and isinstance(supplied, str) and supplied.strip()
-              and hmac.compare_digest(supplied.encode(), str(pw).encode()))
+    # timing-safe compare against the env var (preferred) or the stored digest;
+    # the plaintext password is no longer persisted in the settings table
+    ok = bool(isinstance(supplied, str) and supplied.strip() and _admin_password_ok(supplied))
     if ok:
         _login_note_success(ip)
     else:
@@ -359,27 +395,33 @@ async def login(payload: dict, request: Request):
     return {"ok": ok}
 
 
-@app.get("/admin/state")
-async def state(x_admin_token: str = Header(default="")):
-    _require_admin(x_admin_token)
+def _state_payload():
+    """Build the dashboard snapshot. Runs off the event loop (see admin_cache)."""
     s = db.get_all_settings()
     # never ship any secret to the browser: strip gateway_key/upstream_key/
     # admin_password from settings, and redact every per-endpoint and client key.
     safe = _sanitize_state_settings(s)
-    proxies = db.list_proxies(limit=200)
-    counts = db.proxy_counts()
     return {
         "settings": safe,
         # masked view of the persisted embedded-agent brain (api_key -> last-4 only)
         "agent_brain": agent.saved_brain_public(),
-        "proxies": proxies,
-        "counts": counts,
+        "proxies": db.list_proxies(limit=200),
+        "counts": db.proxy_counts(),
         "keywords": db.list_keywords(),
         "endpoints": [_sanitize_endpoint(e) for e in db.list_endpoints()],
         "api_keys": [_sanitize_api_key(k) for k in db.list_api_keys()],
         "stats": db.stats(),
+        "usage": db.usage_stats(),
         "logs": db.recent_logs(80),
     }
+
+
+@app.get("/admin/state")
+async def state(x_admin_token: str = Header(default="")):
+    _require_admin(x_admin_token)
+    # Cached for a few seconds: the dashboard polls this on load and the payload is
+    # ~69 KB. Any admin write clears it immediately (middleware above).
+    return await admin_cache.get_or_build("state", 5.0, _state_payload)
 
 
 @app.get("/admin/logs")
@@ -412,7 +454,8 @@ async def log_detail(log_id: int, x_admin_token: str = Header(default="")):
 @app.get("/admin/hotpool")
 async def hotpool_status(x_admin_token: str = Header(default="")):
     _require_admin(x_admin_token)
-    return proxy_pool.get_hot_pool_status()
+    return await admin_cache.get_or_build("hotpool", 5.0,
+                                          proxy_pool.get_hot_pool_status)
 
 
 @app.get("/admin/proxies")
@@ -421,11 +464,20 @@ async def proxies_page(x_admin_token: str = Header(default=""),
     """Paged/filtered proxy list. /admin/state only ships the first 200 rows, so the
     Proxies tab uses this to search and page across the full table."""
     _require_admin(x_admin_token)
-    res = db.search_proxies(q=q.strip(), limit=limit, offset=offset, status=status.strip())
-    res["counts"] = db.proxy_counts()
-    res["limit"] = max(1, min(int(limit), 500))
-    res["offset"] = max(0, int(offset))
-    return res
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    q = str(q or "").strip()
+    status = str(status or "").strip()
+
+    def _build():
+        res = db.search_proxies(q=q, limit=limit, offset=offset, status=status)
+        res["counts"] = db.proxy_counts()
+        res["limit"] = limit
+        res["offset"] = offset
+        return res
+
+    return await admin_cache.get_or_build(
+        f"proxies:{q}:{status}:{limit}:{offset}", 5.0, _build)
 
 
 @app.post("/admin/settings")
@@ -508,6 +560,44 @@ def _validated_endpoint_fields(payload):
     return fields
 
 
+def _validated_proxy_fields(payload):
+    """Proxy routing fields, shared by the add and edit endpoint dialogs.
+
+    v3.0.6 spec 5: the New Endpoint dialog posts the same custom_proxies /
+    proxy_priority / proxy_fallback values as the edit dialog, but endpoint_add
+    only persisted the scalar switches, so a Direct choice (or any custom proxy
+    ordering) made while creating an endpoint was silently dropped and the new
+    endpoint came up with an empty route list. Validate the same way the edit
+    path does and let the caller persist them.
+    """
+    fields = {}
+    if "custom_proxies" in payload:
+        try:
+            fields["custom_proxies"] = validate_custom_proxies(payload["custom_proxies"])
+        except ProxyConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from None
+    if "proxy_priority" in payload:
+        raw = payload["proxy_priority"]
+        try:
+            priority = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            raise HTTPException(400, "proxy_priority must be a JSON list") from None
+        if not isinstance(priority, list):
+            raise HTTPException(400, "proxy_priority must be a JSON list")
+        for key in priority:
+            if not isinstance(key, str):
+                raise HTTPException(400, "proxy_priority entries must be strings")
+            if key not in ("scrape.do", "webshare", "direct") and not re.fullmatch(r"custom_[0-9]+", key):
+                raise HTTPException(400, f"Unknown proxy priority entry: {key}")
+        fields["proxy_priority"] = json.dumps(priority)
+    if "proxy_fallback" in payload:
+        value = payload["proxy_fallback"]
+        if value not in (True, False, 0, 1, "0", "1"):
+            raise HTTPException(400, "proxy_fallback must be boolean or 0/1")
+        fields["proxy_fallback"] = int(value)
+    return fields
+
+
 async def _import_endpoint_webshare(fields):
     try:
         await webshare.import_inventory(fields)
@@ -523,6 +613,7 @@ async def endpoint_add(payload: dict, x_admin_token: str = Header(default="")):
         raise HTTPException(400, "endpoint must be an http(s) URL")
     mode = payload.get("api_mode", "anthropic_messages")
     fields = _validated_endpoint_fields(payload)
+    fields.update(_validated_proxy_fields(payload))
     _unmask_extra_keys(payload, "[]")
     if "extra_keys" in payload:
         fields["extra_keys"] = payload["extra_keys"]
@@ -610,7 +701,14 @@ async def endpoint_key_status(eid: int, x_admin_token: str = Header(default=""))
     row = db.get_endpoint(eid)
     if not row:
         raise HTTPException(404, "Endpoint not found")
-    return {"keys": _endpoint_key_view(row), "key_revision": row["key_revision"]}
+    keys = _saved_endpoint_keys(row)
+    # v3.0.6 spec 1: the dashboard hides the rotation controls (rotation triggers,
+    # daily key reset time, reset-all-keys, quota-only phrase fill) unless there is
+    # somewhere to rotate TO. The flag rides here so the UI never has to guess from
+    # a masked key list, and so the hiding rule is verifiable from the admin API.
+    return {"keys": _endpoint_key_view(row), "key_revision": row["key_revision"],
+            "key_count": len([key for key in keys if key]),
+            "rotation_controls": len([key for key in keys if key]) > 1}
 
 
 @app.post("/admin/endpoint/key-reset")
@@ -817,16 +915,8 @@ def _key_count(e):
     return max(1, n)
 
 
-@app.get("/admin/routing")
-async def routing_view(x_admin_token: str = Header(default=""), window: int = 86400):
-    """The routing-transparency payload: exact try-order + per-endpoint outcomes.
-
-    `order` is the same list `forwarder._targets()` walks, so what the operator
-    sees here is literally what the router does \u2014 position 1 gets the request
-    first, position 2 only if position 1 gives up.
-    """
-    _require_admin(x_admin_token)
-    window = max(300, min(int(window or 86400), 604800))
+def _routing_payload(window):
+    """Try-order + per-endpoint outcomes. Runs off the event loop (see admin_cache)."""
     stats = db.endpoint_stats(window)
     eps = db.list_endpoints()
     order = []
@@ -881,6 +971,32 @@ async def routing_view(x_admin_token: str = Header(default=""), window: int = 86
             # Dedicated proxies have no row in the proxies table, so a dead phone is
             # otherwise invisible in the UI  -  the operator only saw slow requests.
             "dedicated_cooldown": forwarder.dedicated_cooldown_state()}
+
+
+@app.get("/admin/routing")
+async def routing_view(x_admin_token: str = Header(default=""), window: int = 86400):
+    """The routing-transparency payload: exact try-order + per-endpoint outcomes.
+
+    `order` is the same list `forwarder._targets()` walks, so what the operator
+    sees here is literally what the router does \u2014 position 1 gets the request
+    first, position 2 only if position 1 gives up.
+
+    The heavy aggregation runs in a worker thread and is cached for a few seconds
+    (this endpoint measured 38.5 s and was aborting the mobile dashboard).
+    """
+    _require_admin(x_admin_token)
+    window = max(300, min(int(window or 86400), 604800))
+    return await admin_cache.get_or_build(
+        f"routing:{window}", 10.0, lambda: _routing_payload(window))
+
+
+@app.get("/admin/usage")
+async def usage_view(x_admin_token: str = Header(default=""), window: int = 86400):
+    """Server-side token accounting per path, incl. prompt-cache hit rate."""
+    _require_admin(x_admin_token)
+    window = max(300, min(int(window or 86400), 604800))
+    return await admin_cache.get_or_build(
+        f"usage:{window}", 10.0, lambda: db.usage_stats(window))
 
 
 @app.post("/admin/endpoint/test")
@@ -1134,3 +1250,16 @@ async def get_log_tags(x_admin_token: str = Header(default="")):
                methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 async def proxy_v1(path: str, request: Request):
     return await forwarder.forward(request, f"v1/{path}")
+
+
+@app.api_route("/v1beta/{path:path}",
+               methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
+async def proxy_v1beta(path: str, request: Request):
+    """Native Google Gemini routes (``/v1beta/models/<model>:generateContent``).
+
+    A client that speaks Gemini natively can point its SDK straight at the
+    gateway. The path is forwarded verbatim, so ``translate.detect_client_shape``
+    sees "gemini" and either passes the body to a Gemini endpoint unchanged or
+    translates it for an OpenAI/Anthropic one.
+    """
+    return await forwarder.forward(request, f"v1beta/{path}")

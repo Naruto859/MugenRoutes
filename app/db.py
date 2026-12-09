@@ -40,7 +40,8 @@ DEFAULT_SETTINGS = {
     "gateway_key": "",                            # key clients must present to THIS gateway
     "upstream_key": "",                           # key the gateway sends upstream (defaults to gateway_key)
     "require_client_key": "1",                    # 1 = clients must send the gateway_key
-    "admin_password": "",
+    "admin_password": "",                         # legacy row, always kept blank
+    "admin_password_sha256": "",                  # dashboard auth digest (no plaintext)
     "model_note": "claude-opus-4-8",              # informational
     "agent_brain_json": "",                       # embedded-agent brain config (JSON). Persisted
                                                   # server-side so it survives across browsers/devices.
@@ -324,7 +325,14 @@ def _init(c):
             req_id     TEXT DEFAULT '',   -- same value for every attempt of one request
             final      INTEGER DEFAULT 0, -- 1 on the row that decided the outcome
             response_snippet TEXT DEFAULT '',
-            api_key_preview TEXT DEFAULT ''
+            api_key_preview TEXT DEFAULT '',
+            -- Server-side usage accounting (added 2026-12-09). Until now the gateway
+            -- stored no token counts at all, so cache hit rate was only measurable
+            -- from client counters. Defaults keep every existing row valid.
+            input_tokens INTEGER DEFAULT 0,
+            cached_tokens INTEGER DEFAULT 0,
+            cache_creation_tokens INTEGER DEFAULT 0,
+            output_tokens INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS endpoints (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -543,6 +551,10 @@ def _init(c):
         c.execute("ALTER TABLE logs ADD COLUMN endpoint TEXT DEFAULT ''")
     if "req_body" not in lcols:
         c.execute("ALTER TABLE logs ADD COLUMN req_body TEXT DEFAULT ''")
+    # Usage columns: idempotent, additive, existing rows keep valid zeros.
+    for _ucol in ("input_tokens", "cached_tokens", "cache_creation_tokens", "output_tokens"):
+        if _ucol not in lcols:
+            c.execute(f"ALTER TABLE logs ADD COLUMN {_ucol} INTEGER DEFAULT 0")
 
     # translation_endpoints: add timeout_seconds migration for existing tables
     tcols = [r[1] for r in c.execute("PRAGMA table_info(translation_endpoints)").fetchall()]
@@ -553,11 +565,64 @@ def _init(c):
         if len(admin.strip()) < 16 or not admin.isascii():
             raise ValueError("ADMIN_PASSWORD must contain at least 16 ASCII characters")
         c.execute("INSERT OR IGNORE INTO settings VALUES ('admin_password', ?)", (admin,))
+    # Admin password is no longer stored in plaintext. The env var ADMIN_PASSWORD is
+    # the source of truth; the settings table keeps only a SHA-256 digest so an
+    # existing install keeps working and a DB leak yields no usable password.
+    _env_pw = (os.getenv("ADMIN_PASSWORD") or "").strip()
+    _row = c.execute("SELECT value FROM settings WHERE key='admin_password'").fetchone()
+    _plain = (_row["value"] if _row and _row["value"] else "")
+    _hrow = c.execute(
+        "SELECT value FROM settings WHERE key='admin_password_sha256'").fetchone()
+    _have_hash = bool(_hrow and _hrow["value"])
+    if _env_pw:
+        if not _have_hash or _plain:
+            c.execute(
+                "INSERT INTO settings(key, value) VALUES ('admin_password_sha256', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_hash_password(_env_pw),))
+        if _plain:
+            c.execute("UPDATE settings SET value='' WHERE key='admin_password'")
+    elif _plain:
+        c.execute(
+            "INSERT INTO settings(key, value) VALUES ('admin_password_sha256', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_hash_password(_plain),))
+        c.execute("UPDATE settings SET value='' WHERE key='admin_password'")
+    elif not _have_hash:
+        _gen = secrets.token_urlsafe(32)
+        c.execute(
+            "INSERT INTO settings(key, value) VALUES ('admin_password_sha256', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_hash_password(_gen),))
+        print("gateway: no ADMIN_PASSWORD set; generated a random admin password digest. "
+              "Set ADMIN_PASSWORD in the environment to choose your own.")
     c.execute("DELETE FROM webshare_inventory WHERE url NOT IN (SELECT url FROM proxies)")
     c.commit()
 
 
 # ----- settings -----
+def _hash_password(password: str) -> str:
+    """Digest used for the admin password; the plaintext never touches the DB."""
+    return hashlib.sha256(str(password).encode("utf-8")).hexdigest()
+
+
+def admin_password_digest() -> str:
+    """Stored digest for dashboard auth, or '' when none is configured."""
+    return str(get_setting("admin_password_sha256", "") or "")
+
+
+def set_admin_password(password: str) -> None:
+    """Store only the digest. The plaintext value row is always blanked."""
+    with _lock:
+        c = conn()
+        c.execute(
+            "INSERT INTO settings(key, value) VALUES ('admin_password_sha256', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_hash_password(password),))
+        c.execute("UPDATE settings SET value='' WHERE key='admin_password'")
+        c.commit()
+
+
 def get_setting(key, default=""):
     """Read a setting, falling back to DEFAULT_SETTINGS before the caller's default.
 
@@ -586,10 +651,19 @@ def set_setting(key, value):
 def update_settings(fields):
     """Validate a complete operator settings update before writing any row."""
     values = {}
+    new_password = None
     for key, value in fields.items():
         if key == "admin_password":
             if not isinstance(value, str) or len(value.strip()) < 16 or not value.isascii():
                 raise ValueError("Admin password must contain at least 16 ASCII characters")
+            if (os.getenv("ADMIN_PASSWORD") or "").strip():
+                raise ValueError(
+                    "The admin password is managed by the ADMIN_PASSWORD environment "
+                    "variable on this host; change it there instead.")
+            # Only the digest is persisted; the plaintext must never reach the DB.
+            new_password = value
+            key = "admin_password_sha256"
+            value = _hash_password(value)
         elif key not in DEFAULT_SETTINGS or key == "agent_brain_json":
             raise ValueError("Unknown or protected setting")
         if type(value) not in (str, int, float, bool):
@@ -631,6 +705,9 @@ def update_settings(fields):
     with _lock, conn() as c:
         c.executemany("INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                       values.items())
+        if new_password is not None:
+            # Never leave an old plaintext copy behind after a password change.
+            c.execute("UPDATE settings SET value='' WHERE key='admin_password'")
 
 
 def get_all_settings():
@@ -997,8 +1074,8 @@ def add_log(**f):
     with _lock:
         c = conn()
         c.execute(
-            "INSERT INTO logs(ts, method, path, status, proxy, attempts, stream, redactions, ms, note, ip, model, detail, endpoint, source, req_body, req_id, final, response_snippet, api_key_preview) "
-            "VALUES (:ts, :method, :path, :status, :proxy, :attempts, :stream, :redactions, :ms, :note, :ip, :model, :detail, :endpoint, :source, :req_body, :req_id, :final, :response_snippet, :api_key_preview)",
+            "INSERT INTO logs(ts, method, path, status, proxy, attempts, stream, redactions, ms, note, ip, model, detail, endpoint, source, req_body, req_id, final, response_snippet, api_key_preview, input_tokens, cached_tokens, cache_creation_tokens, output_tokens) "
+            "VALUES (:ts, :method, :path, :status, :proxy, :attempts, :stream, :redactions, :ms, :note, :ip, :model, :detail, :endpoint, :source, :req_body, :req_id, :final, :response_snippet, :api_key_preview, :input_tokens, :cached_tokens, :cache_creation_tokens, :output_tokens)",
             {
                 "ts": f.get("ts", time.time()),
                 "method": f.get("method", ""),
@@ -1020,6 +1097,10 @@ def add_log(**f):
                 "final": 1 if f.get("final") else 0,
                 "response_snippet": (f.get("response_snippet") or "")[:6000],
                 "api_key_preview": preview,
+                "input_tokens": int(f.get("input_tokens") or 0),
+                "cached_tokens": int(f.get("cached_tokens") or 0),
+                "cache_creation_tokens": int(f.get("cache_creation_tokens") or 0),
+                "output_tokens": int(f.get("output_tokens") or 0),
             },
         )
         # keep last 500
@@ -1106,10 +1187,42 @@ def endpoint_key_attempt_revision(eid, revision):
     return row[0] if row and (row[1] or 0) <= revision else revision
 
 
+def _spare_key_list(raw):
+    """Non-empty spare keys stored as the endpoint's extra_keys JSON list."""
+    try:
+        spares = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(spares, list):
+        return []
+    return [key for key in spares if key]
+
+
 def select_endpoint_key(eid, hashes, now, failed_hash=None, until=None, *, prefer_first=False, excluded=(),
                         key_revision=None):
+    """Choose the key this endpoint should spend, and park the one that just failed.
+
+    v3.0.6: a single-key endpoint never parks its only key. Providers answer 402/429
+    and quota phrases for many reasons that have nothing to do with the key being
+    unusable (balance, per-minute limit, a bad model), and parking the only key
+    turned one refusal into a self-inflicted lockout until the daily reset. With
+    <= 1 saved key there is nothing to rotate TO, so the mark is pure loss: no row is
+    written and any stale row from an earlier revision is ignored, so the key stays
+    usable until the operator edits or disables it. Multi-key endpoints keep the
+    existing rotation + daily-reset behaviour untouched.
+
+    The predicate is the endpoint's SAVED key count, never the length of ``hashes``:
+    callers legitimately pass a one-element candidate list (a targeted single-key
+    probe) for endpoints that hold several keys, and reading the argument alone
+    would silently stop recording real rotation failures.
+    """
+    single_key = False
     with _lock, conn() as c:
         c.execute("BEGIN IMMEDIATE")
+        saved = c.execute("SELECT api_key, extra_keys FROM endpoints WHERE id=?", (eid,)).fetchone()
+        if saved:
+            spares = _spare_key_list(saved[1])
+            single_key = (1 if (saved[0] or "") else 0) + len(spares) <= 1
         endpoint = c.execute("SELECT key_revision FROM endpoints WHERE id=?", (eid,)).fetchone()
         if not endpoint:
             return next((key for key in hashes if key not in excluded and key != failed_hash), None), None
@@ -1121,12 +1234,13 @@ def select_endpoint_key(eid, hashes, now, failed_hash=None, until=None, *, prefe
                 (eid, failed_hash),
             ).fetchone()[0]
             can_record = (revision or 0) <= key_revision
-        if can_record and failed_hash is not None:
+        if can_record and failed_hash is not None and not single_key:
             c.execute("INSERT INTO endpoint_key_exhaustion VALUES (?,?,?) ON CONFLICT(endpoint_id,key_hash) "
                       "DO UPDATE SET exhausted_until=max(exhausted_until,excluded.exhausted_until)",
                       (eid, failed_hash, until))
-        blocked = dict(c.execute("SELECT key_hash,exhausted_until FROM endpoint_key_exhaustion "
-                                 "WHERE endpoint_id=? AND exhausted_until>?", (eid, now)).fetchall())
+        blocked = {} if single_key else dict(c.execute(
+            "SELECT key_hash,exhausted_until FROM endpoint_key_exhaustion "
+            "WHERE endpoint_id=? AND exhausted_until>?", (eid, now)).fetchall())
         row = c.execute("SELECT active_hash FROM endpoint_key_state WHERE endpoint_id=?", (eid,)).fetchone()
         healthy = [key for key in hashes if key not in blocked and key not in excluded]
         if not healthy:
@@ -1611,3 +1725,41 @@ def stats(window_sec=86400):
         "first_try_pct": round(sum(1 for a in attempts if a == 1) / len(attempts) * 100, 1) if attempts else 0.0,
         "window_sec": window_sec,
     }
+
+
+def usage_stats(window_sec=86400):
+    """Server-side token accounting per request path.
+
+    Only rows the CLIENT actually saw (final=1) are counted, otherwise every retried
+    attempt would inflate the numbers. Cache hit rate is cached/input, which is the
+    figure that was previously only obtainable from client-side counters.
+    """
+    import time as _t
+    cutoff = _t.time() - window_sec
+    with _lock:
+        rows = conn().execute(
+            "SELECT path, input_tokens, cached_tokens, cache_creation_tokens, output_tokens "
+            "FROM logs WHERE ts>=? AND COALESCE(source,'')='' AND final=1 "
+            "AND COALESCE(status,0) BETWEEN 200 AND 299",
+            (cutoff,)).fetchall()
+
+    def _blank():
+        return {"requests": 0, "input_tokens": 0, "cached_tokens": 0,
+                "cache_creation_tokens": 0, "output_tokens": 0, "cache_hit_pct": 0.0}
+
+    totals = _blank()
+    paths = {}
+    for r in rows:
+        slot = paths.setdefault(r["path"] or "", _blank())
+        for target in (totals, slot):
+            target["requests"] += 1
+            target["input_tokens"] += int(r["input_tokens"] or 0)
+            target["cached_tokens"] += int(r["cached_tokens"] or 0)
+            target["cache_creation_tokens"] += int(r["cache_creation_tokens"] or 0)
+            target["output_tokens"] += int(r["output_tokens"] or 0)
+    for target in [totals] + list(paths.values()):
+        inp = target["input_tokens"]
+        target["cache_hit_pct"] = round(target["cached_tokens"] / inp * 100, 1) if inp else 0.0
+    totals["paths"] = paths
+    totals["window_sec"] = window_sec
+    return totals

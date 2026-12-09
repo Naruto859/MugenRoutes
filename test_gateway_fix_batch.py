@@ -25,7 +25,9 @@ def database():
 
 def test_settings_and_foreign_keys(database):
     assert database.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    assert len(db.get_setting("admin_password")) >= 16
+    # The password is no longer stored in plaintext: a fresh DB seeds a 64-char digest.
+    assert len(db.admin_password_digest()) == 64
+    assert db.get_setting("admin_password") == ""
     with pytest.raises(ValueError):
         db.update_settings({"auto_rotation": True, "read_timeout": "nan"})
     assert db.get_setting("auto_rotation") == "0"
@@ -131,7 +133,16 @@ def test_count_tokens_preserves_the_anthropic_side_route(database):
 
 def test_exhausted_endpoint_skips_all_webshare_calls(database):
     _, eid = db.add_endpoint("https://unit.invalid", api_key="upstream-unit")
-    db.update_endpoint(eid, use_webshare_proxy=1, daily_key_reset_ist="09:00")
+    # v3.0.6: a single-key endpoint is never parked, so "all keys exhausted" is now
+    # only reachable when there IS a spare. Give this fixture a spare and park both,
+    # which keeps the original intent (key exhaustion short-circuits before any
+    # proxy work) while matching the new contract.
+    db.update_endpoint(eid, use_webshare_proxy=1, daily_key_reset_ist="09:00",
+                       extra_keys=json.dumps(["upstream-spare"]))
+    now = time.time()
+    for key in ("upstream-unit", "upstream-spare"):
+        db.select_endpoint_key(eid, [webshare.key_fingerprint(key)], now,
+                               webshare.key_fingerprint(key), now + 600)
     target = {"id": eid, "daily_key_reset_ist": "09:00"}
     assert forwarder._select_key(target, ["upstream-unit"], failed="upstream-unit")[0] is None
     db.set_setting("require_client_key", "0")
@@ -145,7 +156,10 @@ def test_exhausted_endpoint_skips_all_webshare_calls(database):
 
     result = asyncio.run(run())
     assert result.status_code == 429
-    assert b"All keys exhausted until 09:00 IST" in result.body
+    # With parked keys on record the reported reset time is the earliest key expiry,
+    # not the configured daily reset clock, so assert the message shape rather than
+    # a hard-coded hour.
+    assert b"All keys exhausted until " in result.body
 
 
 HINDI = "\u092e\u0948\u0902\u0928\u0947 \u0915\u094d\u092f\u093e \u0915\u093f\u092f\u093e"

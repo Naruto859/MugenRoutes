@@ -822,7 +822,7 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <div class="fhint">The same provider may be added more than once &#x2014; one entry per API key, each with its own quota.</div>
 
 <label class="fl" style="margin-top:11px">API mode</label>
-<div class="csel wide" id="epMode" data-val="anthropic_messages"><button class="csel-btn" type="button">Anthropic Messages</button><div class="csel-pop"><div class="csel-opt sel" data-v="anthropic_messages">Anthropic Messages</div><div class="csel-opt" data-v="chat_completions">OpenAI Chat</div><div class="csel-opt" data-v="openai_responses">OpenAI Responses (Codex)</div></div></div>
+<div class="csel wide" id="epMode" data-val="anthropic_messages"><button class="csel-btn" type="button">Anthropic Messages</button><div class="csel-pop"><div class="csel-opt sel" data-v="anthropic_messages">Anthropic Messages</div><div class="csel-opt" data-v="chat_completions">OpenAI Chat</div><div class="csel-opt" data-v="openai_responses">OpenAI Responses (Codex)</div><div class="csel-opt" data-v="gemini">Gemini (generateContent)</div></div></div>
 
 <label class="fl" style="margin-top:11px">Display name <span class="opt">optional</span></label>
 <input class="wide" id="epName" type="text" placeholder="e.g. AgentRouter &#xb7; key 2">
@@ -1509,7 +1509,7 @@ function renderEndpoints(){
     // the right of "Anthropic  /  fallback". They used to trail the three action
     // buttons and wrapped onto a line of their own, which wasted a whole row.
     return`<div class="ep"><span class="eprank">${prim?ICO.star:(e.priority||'\u00b7')}</span>
-<div class="pi"><div class="ip" style="font-family:inherit" title="${esc(e.url)}">${esc(epName(e))}</div><div class="tag">${e.api_mode==='chat_completions'?'OpenAI Chat':e.api_mode==='openai_responses'?'OpenAI Responses':'Anthropic'} \u00b7 ${prim?'primary':'fallback'}${epKeyCount(e)>1?' \u00b7 '+epKeyCount(e)+' keys':''}${e.status&&e.status!=='unknown'?' \u00b7 '+esc(e.status):''}</div></div>
+<div class="pi"><div class="ip" style="font-family:inherit" title="${esc(e.url)}">${esc(epName(e))}</div><div class="tag">${e.api_mode==='chat_completions'?'OpenAI Chat':e.api_mode==='openai_responses'?'OpenAI Responses':e.api_mode==='gemini'?'Gemini':'Anthropic'} \u00b7 ${prim?'primary':'fallback'}${epKeyCount(e)>1?' \u00b7 '+epKeyCount(e)+' keys':''}${e.status&&e.status!=='unknown'?' \u00b7 '+esc(e.status):''}</div></div>
 <div class="epstate">
 <div class="tg ${e.enabled?'on':''}" data-eptg="${e.id}" title="${e.enabled?'Disable':'Enable'} this endpoint"></div>
 <button class="xbtn" data-epdel="${e.id}" title="Remove endpoint" aria-label="Remove endpoint">\u00d7</button>
@@ -1779,6 +1779,7 @@ function openEndpointSettings(e){
   <div class="revealrow"><input id="esKey" type="password" value="${esc(e.api_key||'')}" autocomplete="off" spellcheck="false"><button class="eyebtn" id="esKeyEye" type="button" title="Show key" aria-label="Show key" aria-pressed="false">${EYE_SVG}</button></div>
   <div class="kyActions"><span id="esPrimaryKeyStatus" class="kyStatus"></span><button class="chipbtn" id="esResetPrimaryKey" type="button" aria-label="Reset primary API key">Reset</button></div>
 </div>
+<label class="fl">API dialect</label><div class="csel wide" id="esMode" data-val="${esc(e.api_mode||'anthropic_messages')}"><button class="csel-btn" type="button">Anthropic Messages</button><div class="csel-pop"><div class="csel-opt" data-v="anthropic_messages">Anthropic Messages</div><div class="csel-opt" data-v="chat_completions">OpenAI Chat</div><div class="csel-opt" data-v="openai_responses">OpenAI Responses (Codex)</div><div class="csel-opt" data-v="gemini">Gemini (generateContent)</div></div></div>
 <label class="fl">Model ID override</label><input id="esMod" type="text" value="${esc(e.model_override||'')}" placeholder="e.g. claude-3-opus-123">
 
 <div class="fsect">
@@ -1797,10 +1798,10 @@ function openEndpointSettings(e){
       status codes to choose which refusals put a key in cooldown.
       Remove <code>invalid_api_key</code> from endpoint-switch rules below to try spare keys on that error.
       <button type="button" class="chipbtn" id="esKeyKwFill">Use quota-only phrases</button></div>
+    <label class="fl" for="esDailyKeyReset">Daily Key Reset Time (IST)</label>
+    <div class="revealrow"><input id="esDailyKeyReset" type="time" value="${esc(e.daily_key_reset_ist||'00:00')}">
+      <button class="chipbtn" type="button" id="esResetKeys">Reset all keys</button></div>
   </div>
-  <label class="fl" for="esDailyKeyReset">Daily Key Reset Time (IST)</label>
-  <div class="revealrow"><input id="esDailyKeyReset" type="time" value="${esc(e.daily_key_reset_ist||'00:00')}">
-    <button class="chipbtn" type="button" id="esResetKeys">Reset all keys</button></div>
 </div>
 
 <div class="fsect">
@@ -1826,6 +1827,7 @@ function openEndpointSettings(e){
 
   <div class="field"><div class="meta"><div class="lbl">Transliterate Hindi to Hinglish</div><div class="desc">Use local Hindi transliteration for requests and replies.</div></div><div class="ctrl"><div class="tg" id="esFxLangXlate"></div></div></div>
   <div class="field"><div class="meta"><div class="lbl"><svg class="nicon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12.5a6.5 6.5 0 0 1 0-9M5.5 10.5a3.5 3.5 0 0 1 0-5M8 8h5M10.5 5.5l2.5 2.5-2.5 2.5"/></svg>Upstream Streaming (SSE)</div><div class="desc">Enable real-time streaming from this upstream provider. Keep OFF if the provider does not support SSE.</div></div><div class="ctrl"><div class="tg" id="esFxUpstreamStreaming"></div></div></div>
+  <div class="field"><div class="meta"><div class="lbl"><svg class="nicon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M8 3v10"/><circle cx="8" cy="8" r="5.5"/></svg>Auto Anthropic prompt caching</div><div class="desc">Add cache_control breakpoints to requests forwarded to this Anthropic endpoint (max four, skips bodies that already carry their own). Cuts repeat-prompt cost on long conversations.</div></div><div class="ctrl"><div class="tg" id="esFxAnthropicCache"></div></div></div>
 </div>
 
 <div class="fsect" id="txEngineSect" style="display:none">
@@ -1967,6 +1969,8 @@ function openEndpointSettings(e){
     });
   }
   let keyStatusRequest = 0;
+  // v3.0.6 spec 1: null until the server answers; then authoritative.
+  let _rotationControls = null;
   const keyStatusLabel = state => {
     if(state?.exhausted_until){
       const time=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(state.exhausted_until*1000));
@@ -1979,6 +1983,10 @@ function openEndpointSettings(e){
     const result=await apiGet('/admin/endpoint/'+e.id+'/key-status');
     if(!result || !Array.isArray(result.keys)) return;
     if(request !== keyStatusRequest || result.key_revision !== e.key_revision) return;
+    if (typeof result.rotation_controls === 'boolean') {
+      _rotationControls = result.rotation_controls;
+      applyRotationVisibility();
+    }
     primaryStatus.textContent=keyStatusLabel(result.keys[0]);
     keyList.querySelectorAll('.kyStatus').forEach(el=>{el.textContent=keyStatusLabel(result.keys[Number(el.dataset.saved)+1]);});
   }
@@ -2058,7 +2066,23 @@ function openEndpointSettings(e){
       };
     });
     $$('#extraKeyList .kydel').forEach(b => {
-      b.onclick = () => { keyRows.splice(+b.dataset.idx, 1); renderKeyRows(); };
+      // v3.0.6 spec 2: removing a key is destructive and was one mis-aimed click
+      // away from silently dropping a spare. Reuse the same Confirm/Cancel dialog
+      // the endpoint-delete flow uses; Cancel leaves the draft untouched.
+      b.onclick = async () => {
+        if (savingKeys) return;
+        const index = +b.dataset.idx;
+        const row = keyRows[index];
+        const label = row && row.val ? 'this saved API key' : 'this unsaved API key';
+        const ok = await confirmDialog({
+          title: 'Remove API key',
+          body: 'Remove ' + label + ' from this endpoint? Saving afterwards applies the change.',
+          okText: 'Remove',
+        });
+        if (!ok || !b.isConnected) return;
+        keyRows.splice(index, 1);
+        renderKeyRows();
+      };
     });
     $$('#extraKeyList .kyReset').forEach(b=>b.onclick=()=>resetKey(Number(b.dataset.saved)+1));
     $$('#extraKeyList .kyPrimary').forEach(b=>b.onclick=async()=>{
@@ -2113,9 +2137,21 @@ function openEndpointSettings(e){
     });
     refreshKeyStatus().catch(()=>{});
     syncKeyActions();
-    // The rotation-trigger field only makes sense once there is somewhere to rotate to.
-    const kw = $('#krulesWrap');
-    if (kw) kw.classList.toggle('show', keyRows.length > 0);
+    // v3.0.6 spec 1: rotation/reset controls only make sense once there is
+    // somewhere to rotate to. All four of them (rotation triggers, daily reset
+    // time, Reset all keys, quota-only fill) live inside #krulesWrap, so hiding
+    // the wrapper hides them together with no dead labels left behind.
+    applyRotationVisibility();
+  }
+
+  function applyRotationVisibility(){
+    const wrap = $('#krulesWrap');
+    if (!wrap) return;
+    const show = keyRows.length > 0 || _rotationControls === true;
+    wrap.classList.toggle('show', show);
+    wrap.hidden = !show;
+    wrap.setAttribute('aria-hidden', show ? 'false' : 'true');
+    wrap.dataset.keyCount = String(keyRows.length + 1);
   }
 
   let currentCustomProxies = customProxies.map(v => ({uid: 'u' + (_uidSeq++), val: v}));
@@ -2364,6 +2400,7 @@ function openEndpointSettings(e){
 
     ['esFxLangXlate','fx_translate_language'],
     ['esFxUpstreamStreaming','fx_upstream_streaming'],
+    ['esFxAnthropicCache','fx_anthropic_cache'],
   ];
   let _epFx={};
   try{ _epFx=e.fx_flags?JSON.parse(e.fx_flags):{}; }catch(_){ _epFx={}; }
@@ -2386,6 +2423,18 @@ function openEndpointSettings(e){
       if (key === 'fx_translate_language') _txToggleChanged();
     };
   });
+
+  // API dialect for this endpoint. Gemini is a distinct wire protocol (its model
+  // lives in the URL path and auth is x-goog-api-key), so it must be selectable
+  // per endpoint rather than inferred from the base URL.
+  if ($('#esMode')) {
+    mkCsel('esMode', [
+      {v:'anthropic_messages', l:'Anthropic Messages'},
+      {v:'chat_completions', l:'OpenAI Chat'},
+      {v:'openai_responses', l:'OpenAI Responses (Codex)'},
+      {v:'gemini', l:'Gemini (generateContent)'}
+    ], e.api_mode || 'anthropic_messages');
+  }
 
   // --- Translation Engine chain (2026-09-14) ---------------------------------
   // Orderable backends below the language toggle: "google" is built-in;
@@ -2484,7 +2533,10 @@ function openEndpointSettings(e){
     const mm = $('#txbMode');
     mm.dataset.val = row.api_mode || 'chat_completions';
     const mb = mm.querySelector('.csel-btn');
-    if (mb) mb.textContent = (row.api_mode === 'anthropic_messages' ? 'Anthropic Messages' : 'OpenAI Chat Completions');
+    if (mb) mb.textContent = (row.api_mode === 'anthropic_messages' ? 'Anthropic Messages'
+      : row.api_mode === 'gemini' ? 'Gemini (generateContent)'
+      : row.api_mode === 'openai_responses' ? 'OpenAI Responses (Codex)'
+      : 'OpenAI Chat Completions');
     mm.querySelectorAll('.csel-opt').forEach(o => o.classList.toggle('sel', o.dataset.v === (row.api_mode || 'chat_completions')));
     openModal('txbModal');
   }
@@ -2691,6 +2743,7 @@ function openEndpointSettings(e){
       name:$('#esName').value.trim(),
       url:$('#esUrl').value.trim(),
       api_key:submittedPrimary,
+      api_mode:(($('#esMode') && $('#esMode').dataset.val) || e.api_mode || 'anthropic_messages'),
       model_override:$('#esMod').value.trim(),
       failover_trigger_keywords:$('#esKw').value.trim(),
       endpoint_failover_keywords:$('#esEpKw').value.trim(),
@@ -3106,7 +3159,7 @@ function openEndpointChat(cfg){
   // it sat pressed against the input with no breathing room (and scrolled away anyway).
   $('#chatLog').innerHTML='<div class="chatempty">Send a message to test this endpoint end to end \u2014 its own key, its own proxy chain.</div>';
   const meta=$('#chatMeta');
-  if(meta)meta.textContent=(cfg.model||'model')+' \u00b7 '+(cfg.api_mode==='chat_completions'?'OpenAI Chat':cfg.api_mode==='openai_responses'?'OpenAI Responses':'Anthropic');
+  if(meta)meta.textContent=(cfg.model||'model')+' \u00b7 '+(cfg.api_mode==='chat_completions'?'OpenAI Chat':cfg.api_mode==='openai_responses'?'OpenAI Responses':cfg.api_mode==='gemini'?'Gemini':'Anthropic');
   $('#chatInput').value='';autoGrow($('#chatInput'));syncChatSend();
   openModal('chatModal');
   setTimeout(()=>$('#chatInput').focus(),100);

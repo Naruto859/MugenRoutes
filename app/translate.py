@@ -86,6 +86,11 @@ def detect_client_shape(path: str, body: Optional[dict] = None) -> str:
         return "responses"
     if p.endswith("messages"):
         return "anthropic"
+    # Gemini native: /v1beta/models/<model>:generateContent, with or without the
+    # ?alt=sse streaming query. Matched on the path only  -  a native body carries
+    # "contents", which no other dialect uses, so there is nothing to disambiguate.
+    if "generatecontent" in p or ("models/" in p and "contents" in (body or {})):
+        return "gemini"
     if isinstance(body, dict):
         if "max_output_tokens" in body:
             return "responses"
@@ -105,7 +110,7 @@ def detect_client_shape(path: str, body: Optional[dict] = None) -> str:
     return "anthropic"
 
 
-DIALECTS = ("anthropic", "openai", "responses")
+DIALECTS = ("anthropic", "openai", "responses", "gemini")
 
 # Endpoint api_mode values (db column) -> dialect name.
 _MODE_TO_DIALECT = {
@@ -115,6 +120,8 @@ _MODE_TO_DIALECT = {
     "responses": "responses",
     "anthropic_messages": "anthropic",
     "anthropic": "anthropic",
+    "gemini": "gemini",
+    "gemini_generate_content": "gemini",
 }
 
 
@@ -124,7 +131,8 @@ def mode_of_dialect(dialect: str) -> str:
         raise ValueError(f"unknown dialect {dialect!r}")
     return {"anthropic": "anthropic_messages",
             "openai": "openai",
-            "responses": "openai_responses"}[dialect]
+            "responses": "openai_responses",
+            "gemini": "gemini"}[dialect]
 
 
 def dialect_of_mode(endpoint_mode: str) -> str:
@@ -199,6 +207,72 @@ def _anthropic_image_to_oai(block: dict) -> Optional[dict]:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:24]}"
+
+
+# --------------------------------------------------------------------------
+# Prompt-cache usage pass-through (v3.0.6 spec 3)
+#
+# Providers report prompt-cache hits under different names: OpenAI uses
+# ``usage.prompt_tokens_details.cached_tokens``, the Responses dialect uses
+# ``usage.input_tokens_details.cached_tokens``, and Anthropic uses
+# ``usage.cache_read_input_tokens``. Every translator used to rebuild ``usage``
+# from input/output only, so a cached prompt looked like a full-price prompt to
+# the client. These helpers keep the mapping one-way-per-hop and, crucially,
+# return None when the field is absent so an upstream that never reports cache
+# usage produces byte-identical output to before.
+# --------------------------------------------------------------------------
+
+def _cached_tokens_from_oai(usage: Any) -> Optional[int]:
+    """Cache-hit count from an OpenAI/Responses usage object, or None if absent."""
+    if not isinstance(usage, dict):
+        return None
+    for outer in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(outer)
+        if isinstance(details, dict):
+            value = details.get("cached_tokens")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+    return None
+
+
+def _cache_read_from_anthropic(usage: Any) -> Optional[int]:
+    """Cache-read count from an Anthropic usage object, or None if absent."""
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("cache_read_input_tokens")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _cache_creation_from_anthropic(usage: Any) -> Optional[int]:
+    """Cache-WRITE count from an Anthropic usage object, or None if absent.
+
+    Anthropic bills cache writes separately (``cache_creation_input_tokens``),
+    so dropping it on the way out made a caching request look cheaper than it
+    was. No other dialect has the field, hence the details-bag carrier on the
+    OpenAI side.
+    """
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("cache_creation_input_tokens")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _cache_creation_from_oai(usage: Any) -> Optional[int]:
+    """Cache-write count carried in an OpenAI usage details bag, or None."""
+    if not isinstance(usage, dict):
+        return None
+    for outer in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(outer)
+        if isinstance(details, dict):
+            value = details.get("cache_creation_tokens")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+    return None
+
 
 
 _FINISH_TO_STOP = {
@@ -543,6 +617,16 @@ def oai_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
                        "input": args if isinstance(args, dict) else {}})
 
     usage = resp.get("usage") or {}
+    anth_usage = {
+        "input_tokens": usage.get("prompt_tokens") or 0,
+        "output_tokens": usage.get("completion_tokens") or 0,
+    }
+    cached = _cached_tokens_from_oai(usage)
+    if cached is not None:
+        anth_usage["cache_read_input_tokens"] = cached
+    _created = _cache_creation_from_oai(usage)
+    if _created is not None:
+        anth_usage["cache_creation_input_tokens"] = _created
     return {
         "id": resp.get("id") or _new_id("msg"),
         "type": "message",
@@ -551,10 +635,7 @@ def oai_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
         "content": blocks,
         "stop_reason": _FINISH_TO_STOP.get(choice.get("finish_reason") or "", "end_turn"),
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": usage.get("prompt_tokens") or 0,
-            "output_tokens": usage.get("completion_tokens") or 0,
-        },
+        "usage": anth_usage,
     }
 
 
@@ -583,6 +664,19 @@ def anthropic_response_to_oai(msg: dict, *, model: str = "") -> dict:
     usage = msg.get("usage") or {}
     pt = usage.get("input_tokens") or 0
     ct = usage.get("output_tokens") or 0
+    oai_usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+    cached = _cache_read_from_anthropic(usage)
+    created = _cache_creation_from_anthropic(usage)
+    details: Dict[str, Any] = {}
+    if cached is not None:
+        details["cached_tokens"] = cached
+    if created is not None:
+        # OpenAI's dialect has no cache-write field; carry it in the details bag so
+        # a client that understands it can still see the write, and so the value
+        # survives a round trip back to Anthropic.
+        details["cache_creation_tokens"] = created
+    if details:
+        oai_usage["prompt_tokens_details"] = details
     return {
         "id": msg.get("id") or _new_id("chatcmpl"),
         "object": "chat.completion",
@@ -593,7 +687,7 @@ def anthropic_response_to_oai(msg: dict, *, model: str = "") -> dict:
             "message": message,
             "finish_reason": _STOP_TO_FINISH.get(msg.get("stop_reason") or "", "stop"),
         }],
-        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+        "usage": oai_usage,
     }
 
 
@@ -631,6 +725,10 @@ class AnthropicToOaiStream:
         # made the figure vanish for every translated stream (and for the
         # anthropic->responses chain, whose terminal envelope must carry it).
         self.usage = {"input_tokens": 0, "output_tokens": 0}
+        # None until the upstream reports cache reads, so a provider that never
+        # reports them emits exactly the frames it always did.
+        self.cached_tokens: Optional[int] = None
+        self.cache_creation: Optional[int] = None
 
     def _chunk(self, delta: dict, finish: Optional[str] = None) -> bytes:
         payload = {
@@ -642,6 +740,13 @@ class AnthropicToOaiStream:
             pt, ct = self.usage["input_tokens"], self.usage["output_tokens"]
             payload["usage"] = {"prompt_tokens": pt, "completion_tokens": ct,
                                 "total_tokens": pt + ct}
+            if self.cached_tokens is not None or self.cache_creation is not None:
+                _det = {}
+                if self.cached_tokens is not None:
+                    _det["cached_tokens"] = self.cached_tokens
+                if self.cache_creation is not None:
+                    _det["cache_creation_tokens"] = self.cache_creation
+                payload["usage"]["prompt_tokens_details"] = _det
         return _sse(None, payload)
 
     def feed(self, event: Optional[str], data: str) -> List[bytes]:
@@ -668,6 +773,12 @@ class AnthropicToOaiStream:
             mu = m.get("usage") or {}
             if mu.get("input_tokens"):
                 self.usage["input_tokens"] = mu["input_tokens"]
+            cached = _cache_read_from_anthropic(mu)
+            if cached is not None:
+                self.cached_tokens = cached
+            created = _cache_creation_from_anthropic(mu)
+            if created is not None:
+                self.cache_creation = created
             return out
 
         if t == "content_block_start":
@@ -712,6 +823,14 @@ class AnthropicToOaiStream:
                 self.usage["output_tokens"] = du["output_tokens"]
             if du.get("input_tokens"):
                 self.usage["input_tokens"] = du["input_tokens"]
+            cached = _cache_read_from_anthropic(du)
+            if cached is not None:
+                self.cached_tokens = cached
+            # Some upstreams report the cache WRITE here rather than in message_start;
+            # without this the terminal chunk silently dropped it.
+            created = _cache_creation_from_anthropic(du)
+            if created is not None:
+                self.cache_creation = created
             return out
 
         if t == "message_stop":
@@ -769,6 +888,9 @@ class OaiToAnthropicStream:
         self.tool_open: Dict[int, bool] = {}
         self.stop_reason = "end_turn"
         self.usage = {"input_tokens": 0, "output_tokens": 0}
+        # None until the upstream reports prompt cache hits (see spec 3).
+        self.cached_tokens: Optional[int] = None
+        self.cache_creation: Optional[int] = None
         self.done = False
         self.saw_terminal = False
 
@@ -781,9 +903,16 @@ class OaiToAnthropicStream:
             "message": {"id": self.mid, "type": "message", "role": "assistant",
                         "model": self.model, "content": [], "stop_reason": None,
                         "stop_sequence": None,
-                        "usage": {"input_tokens": self.usage["input_tokens"],
-                                  "output_tokens": 0}},
+                        "usage": self._start_usage()},
         })]
+
+    def _start_usage(self) -> Dict[str, Any]:
+        usage: Dict[str, Any] = {"input_tokens": self.usage["input_tokens"], "output_tokens": 0}
+        if self.cached_tokens is not None:
+            usage["cache_read_input_tokens"] = self.cached_tokens
+        if self.cache_creation is not None:
+            usage["cache_creation_input_tokens"] = self.cache_creation
+        return usage
 
     def _close_open_blocks(self) -> List[bytes]:
         out = []
@@ -831,6 +960,12 @@ class OaiToAnthropicStream:
         if u:
             self.usage["input_tokens"] = u.get("prompt_tokens") or self.usage["input_tokens"]
             self.usage["output_tokens"] = u.get("completion_tokens") or self.usage["output_tokens"]
+            cached = _cached_tokens_from_oai(u)
+            if cached is not None:
+                self.cached_tokens = cached
+            created = _cache_creation_from_oai(u)
+            if created is not None:
+                self.cache_creation = created
 
         choices = obj.get("choices") or []
         if not choices:
@@ -886,10 +1021,15 @@ class OaiToAnthropicStream:
         out.extend(self._start())
         out.extend(self._close_open_blocks())
         if self.saw_terminal:
+            delta_usage: Dict[str, Any] = {"output_tokens": self.usage["output_tokens"]}
+            if self.cached_tokens is not None:
+                delta_usage["cache_read_input_tokens"] = self.cached_tokens
+            if self.cache_creation is not None:
+                delta_usage["cache_creation_input_tokens"] = self.cache_creation
             out.append(_sse("message_delta", {
                 "type": "message_delta",
                 "delta": {"stop_reason": self.stop_reason, "stop_sequence": None},
-                "usage": {"output_tokens": self.usage["output_tokens"]}}))
+                "usage": delta_usage}))
             out.append(_sse("message_stop", {"type": "message_stop"}))
             self.done = True
             return out
@@ -1408,6 +1548,11 @@ def oai_response_to_responses(resp: dict, *, model: str = "") -> dict:
     pt = usage.get("prompt_tokens") or 0
     ct = usage.get("completion_tokens") or 0
     finish = choice.get("finish_reason") or ""
+    resp_usage: Dict[str, Any] = {"input_tokens": pt, "output_tokens": ct,
+                                  "total_tokens": usage.get("total_tokens") or (pt + ct)}
+    cached = _cached_tokens_from_oai(usage)
+    if cached is not None:
+        resp_usage["input_tokens_details"] = {"cached_tokens": cached}
     out: Dict[str, Any] = {
         "id": resp.get("id") or _new_id("resp"),
         "object": "response",
@@ -1415,8 +1560,7 @@ def oai_response_to_responses(resp: dict, *, model: str = "") -> dict:
         "status": "incomplete" if finish == "length" else "completed",
         "model": resp.get("model") or model or "",
         "output": output,
-        "usage": {"input_tokens": pt, "output_tokens": ct,
-                  "total_tokens": usage.get("total_tokens") or (pt + ct)},
+        "usage": resp_usage,
     }
     if finish == "length":
         out["incomplete_details"] = {"reason": "max_output_tokens"}
@@ -1452,6 +1596,10 @@ def anthropic_response_to_responses(msg: dict, *, model: str = "") -> dict:
     it = usage.get("input_tokens") or 0
     ot = usage.get("output_tokens") or 0
     stop = msg.get("stop_reason") or ""
+    resp_usage: Dict[str, Any] = {"input_tokens": it, "output_tokens": ot, "total_tokens": it + ot}
+    cached = _cache_read_from_anthropic(usage)
+    if cached is not None:
+        resp_usage["input_tokens_details"] = {"cached_tokens": cached}
     out: Dict[str, Any] = {
         "id": msg.get("id") or _new_id("resp"),
         "object": "response",
@@ -1459,7 +1607,7 @@ def anthropic_response_to_responses(msg: dict, *, model: str = "") -> dict:
         "status": "incomplete" if stop == "max_tokens" else "completed",
         "model": msg.get("model") or model or "",
         "output": output,
-        "usage": {"input_tokens": it, "output_tokens": ot, "total_tokens": it + ot},
+        "usage": resp_usage,
     }
     if stop == "max_tokens":
         out["incomplete_details"] = {"reason": "max_output_tokens"}
@@ -1508,6 +1656,14 @@ def responses_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
         blocks.append({"type": "tool_use", "id": c["id"], "name": c["name"],
                        "input": _args_to_dict(c["arguments"])})
     usage = resp.get("usage") or {}
+    anth_usage: Dict[str, Any] = {"input_tokens": usage.get("input_tokens") or 0,
+                                  "output_tokens": usage.get("output_tokens") or 0}
+    cached = _cached_tokens_from_oai(usage)
+    if cached is not None:
+        anth_usage["cache_read_input_tokens"] = cached
+    _created = _cache_creation_from_oai(usage)
+    if _created is not None:
+        anth_usage["cache_creation_input_tokens"] = _created
     return {
         "id": resp.get("id") or _new_id("msg"),
         "type": "message",
@@ -1516,8 +1672,7 @@ def responses_response_to_anthropic(resp: dict, *, model: str = "") -> dict:
         "content": blocks,
         "stop_reason": stop,
         "stop_sequence": None,
-        "usage": {"input_tokens": usage.get("input_tokens") or 0,
-                  "output_tokens": usage.get("output_tokens") or 0},
+        "usage": anth_usage,
     }
 
 
@@ -1537,6 +1692,11 @@ def responses_response_to_oai(resp: dict, *, model: str = "") -> dict:
     usage = resp.get("usage") or {}
     pt = usage.get("input_tokens") or 0
     ct = usage.get("output_tokens") or 0
+    oai_usage: Dict[str, Any] = {"prompt_tokens": pt, "completion_tokens": ct,
+                                 "total_tokens": usage.get("total_tokens") or (pt + ct)}
+    cached = _cached_tokens_from_oai(usage)
+    if cached is not None:
+        oai_usage["prompt_tokens_details"] = {"cached_tokens": cached}
     return {
         "id": resp.get("id") or _new_id("chatcmpl"),
         "object": "chat.completion",
@@ -1544,14 +1704,697 @@ def responses_response_to_oai(resp: dict, *, model: str = "") -> dict:
         "model": resp.get("model") or model or "",
         "choices": [{"index": 0, "message": message,
                      "finish_reason": _STOP_TO_FINISH.get(stop, "stop")}],
-        "usage": {"prompt_tokens": pt, "completion_tokens": ct,
-                  "total_tokens": usage.get("total_tokens") or (pt + ct)},
+        "usage": oai_usage,
     }
 
 
 # --------------------------------------------------------------------------
 # Three-way dispatch
 # --------------------------------------------------------------------------
+
+def _has_cache_control(body: dict) -> bool:
+    """Does this Anthropic body already carry a client-chosen breakpoint?"""
+    def markable(block: Any) -> bool:
+        return isinstance(block, dict) and isinstance(block.get("cache_control"), dict)
+
+    system = body.get("system")
+    if isinstance(system, list) and any(markable(b) for b in system):
+        return True
+    if isinstance(body.get("tools"), list) and any(markable(t) for t in body["tools"]):
+        return True
+    for m in body.get("messages") or []:
+        if isinstance(m, dict) and isinstance(m.get("content"), list):
+            if any(markable(b) for b in m["content"]):
+                return True
+    return False
+
+
+
+
+# --------------------------------------------------------------------------
+# GEMINI NATIVE (generateContent / streamGenerateContent)   [v3.0.7]
+#
+# Google's native wire format is a third family entirely: there is no
+# ``messages`` array, roles are ``user`` / ``model``, system prompts live in
+# ``systemInstruction``, tools are ``functionDeclarations`` and calls come back
+# as ``functionCall`` parts. Endpoints that expose the native API (rather than
+# an OpenAI-compatible shim) reject every OpenAI/Anthropic body outright, so the
+# gateway translates into and out of this shape instead of forwarding it.
+#
+# The conversion goes through the OpenAI dialect as the hub for the same reason
+# the stream translators do: one well-tested hop per direction beats five
+# hand-written pairwise mappers that drift apart.
+# --------------------------------------------------------------------------
+
+# Gemini finishes with an upper-case enum; OpenAI/Anthropic use words.
+_FINISH_GEMINI_TO_OAI = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "SPII": "content_filter",
+    "MALFORMED_FUNCTION_CALL": "tool_calls",
+    "OTHER": "stop",
+}
+_FINISH_OAI_TO_GEMINI = {
+    "stop": "STOP",
+    "length": "MAX_TOKENS",
+    "tool_calls": "STOP",
+    "function_call": "STOP",
+    "content_filter": "SAFETY",
+}
+
+
+def _inline_data_from_url(url: str) -> Optional[dict]:
+    """A ``data:`` URL becomes Gemini's ``inlineData``; anything else is skipped.
+
+    Gemini's native API has no "fetch this URL for me" field, and silently
+    dropping a picture is better than sending a part the upstream will reject.
+    """
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return None
+    try:
+        header, b64 = url.split(",", 1)
+        mime = header[5:].split(";")[0] or "image/png"
+    except ValueError:
+        return None
+    return {"inlineData": {"mimeType": mime, "data": b64}}
+
+
+def _gemini_parts_from_oai_content(content: Any) -> List[dict]:
+    """OpenAI message content → list of Gemini parts."""
+    if isinstance(content, str):
+        return [{"text": content}] if content else []
+    parts: List[dict] = []
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, str):
+                if block:
+                    parts.append({"text": block})
+                continue
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind in (None, "text", "input_text") and isinstance(block.get("text"), str):
+                if block["text"]:
+                    parts.append({"text": block["text"]})
+            elif kind in ("image_url", "input_image"):
+                url = block.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                inline = _inline_data_from_url(url or "")
+                if inline:
+                    parts.append(inline)
+    return parts
+
+
+def _gemini_system_from_oai(messages: Iterable[Any]) -> Optional[dict]:
+    texts = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            t = _as_text(m.get("content"))
+            if t:
+                texts.append(t)
+    if not texts:
+        return None
+    return {"parts": [{"text": "\n\n".join(texts)}]}
+
+
+def oai_request_to_gemini(body: dict) -> dict:
+    """OpenAI chat-completions request → Gemini ``generateContent`` body."""
+    _require_single_chat_choice(body)
+    out: Dict[str, Any] = {}
+
+    messages = [m for m in (body.get("messages") or []) if isinstance(m, dict)]
+    system = _gemini_system_from_oai(messages)
+    if system:
+        out["systemInstruction"] = system
+
+    # tool_call_id → function name, so a later ``role: tool`` message can be
+    # answered with the NAME Gemini requires (it has no call ids at all).
+    call_names: Dict[str, str] = {}
+    contents: List[dict] = []
+
+    def push(role: str, parts: List[dict]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": parts})
+
+    for m in messages:
+        role = m.get("role")
+        if role in ("system", "developer"):
+            continue
+        if role == "tool":
+            name = call_names.get(m.get("tool_call_id") or "", "tool")
+            text = _as_text(m.get("content"))
+            push("user", [{"functionResponse": {"name": name,
+                                                "response": {"content": text}}}])
+            continue
+        if role == "assistant":
+            parts = _gemini_parts_from_oai_content(m.get("content"))
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                name = fn.get("name") or "tool"
+                call_names[tc.get("id") or name] = name
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args) if args.strip() else {}
+                    except Exception:
+                        args = {"_raw": args}
+                parts.append({"functionCall": {"name": name, "args": args or {}}})
+            push("model", parts)
+            continue
+        push("user", _gemini_parts_from_oai_content(m.get("content")))
+
+    if contents:
+        out["contents"] = contents
+
+    tools = []
+    for t in body.get("tools") or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = (fn or {}).get("name")
+        if not name:
+            continue
+        decl = {"name": name}
+        if fn.get("description"):
+            decl["description"] = fn["description"]
+        params = fn.get("parameters")
+        if isinstance(params, dict) and params:
+            decl["parameters"] = params
+        tools.append(decl)
+    if tools:
+        out["tools"] = [{"functionDeclarations": tools}]
+        tc = body.get("tool_choice")
+        mode = None
+        allowed = None
+        if isinstance(tc, str):
+            mode = {"auto": "AUTO", "none": "NONE", "required": "ANY"}.get(tc)
+        elif isinstance(tc, dict):
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            if tc.get("type") == "function" and fn.get("name"):
+                mode, allowed = "ANY", [fn["name"]]
+            elif tc.get("type") == "auto":
+                mode = "AUTO"
+            elif tc.get("type") in ("any", "required"):
+                mode = "ANY"
+            elif tc.get("type") == "none":
+                mode = "NONE"
+        if mode:
+            cfg: Dict[str, Any] = {"mode": mode}
+            if allowed:
+                cfg["allowedFunctionNames"] = allowed
+            out["toolConfig"] = {"functionCallingConfig": cfg}
+
+    gen: Dict[str, Any] = {}
+    if isinstance(body.get("temperature"), (int, float)):
+        gen["temperature"] = body["temperature"]
+    if isinstance(body.get("top_p"), (int, float)):
+        gen["topP"] = body["top_p"]
+    max_out = body.get("max_completion_tokens", body.get("max_tokens"))
+    if isinstance(max_out, int) and not isinstance(max_out, bool) and max_out > 0:
+        gen["maxOutputTokens"] = max_out
+    stop = body.get("stop")
+    if isinstance(stop, str) and stop:
+        gen["stopSequences"] = [stop]
+    elif isinstance(stop, list) and stop:
+        gen["stopSequences"] = [s for s in stop if isinstance(s, str)][:5]
+    if gen:
+        out["generationConfig"] = gen
+    return out
+
+
+def gemini_request_to_oai(body: dict) -> dict:
+    """Gemini ``generateContent`` body → OpenAI chat-completions request."""
+    out: Dict[str, Any] = {}
+    if body.get("model"):
+        out["model"] = body["model"]
+
+    messages: List[Dict[str, Any]] = []
+    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
+    if sys_inst:
+        text = _as_text(sys_inst.get("parts") if isinstance(sys_inst, dict) else sys_inst)
+        if text:
+            messages.append({"role": "system", "content": text})
+
+    pending_results: List[dict] = []
+    for item in body.get("contents") or []:
+        if not isinstance(item, dict):
+            continue
+        role = "assistant" if item.get("role") in ("model", "assistant") else "user"
+        texts: List[str] = []
+        images: List[dict] = []
+        calls: List[dict] = []
+        results: List[dict] = []
+        for part in item.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("text"), str) and part["text"]:
+                texts.append(part["text"])
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict) and inline.get("data"):
+                mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+                images.append({"type": "image_url",
+                               "image_url": {"url": f"data:{mime};base64,{inline['data']}"}})
+            call = part.get("functionCall") or part.get("function_call")
+            if isinstance(call, dict):
+                # Deterministic id so the matching functionResponse (which only
+                # carries a name) produces the same tool_call_id below.
+                calls.append({"id": "call_" + str(call.get("name") or "tool"),
+                              "type": "function",
+                              "function": {"name": call.get("name") or "tool",
+                                           "arguments": json.dumps(call.get("args") or {})}})
+            resp = part.get("functionResponse") or part.get("function_response")
+            if isinstance(resp, dict):
+                payload = resp.get("response")
+                if isinstance(payload, dict):
+                    payload = payload.get("content", payload)
+                elif payload is None:
+                    payload = {}
+                results.append({"role": "tool",
+                                "tool_call_id": "call_" + str(resp.get("name") or "tool"),
+                                "content": payload if isinstance(payload, str)
+                                else json.dumps(payload, ensure_ascii=False)})
+        if results:
+            messages.extend(results)
+            continue
+        if role == "assistant":
+            msg: Dict[str, Any] = {"role": "assistant"}
+            msg["content"] = "\n".join(texts) if texts else (None if calls else "")
+            if calls:
+                msg["tool_calls"] = calls
+            messages.append(msg)
+            continue
+        if images:
+            parts: List[Any] = []
+            if texts:
+                parts.append({"type": "text", "text": "\n".join(texts)})
+            parts.extend(images)
+            messages.append({"role": "user", "content": parts})
+        else:
+            messages.append({"role": "user", "content": "\n".join(texts)})
+
+    if messages:
+        out["messages"] = messages
+
+    tools = []
+    for group in body.get("tools") or []:
+        if not isinstance(group, dict):
+            continue
+        for decl in group.get("functionDeclarations") or group.get("function_declarations") or []:
+            if not isinstance(decl, dict) or not decl.get("name"):
+                continue
+            fn: Dict[str, Any] = {"name": decl["name"]}
+            if decl.get("description"):
+                fn["description"] = decl["description"]
+            if isinstance(decl.get("parameters"), dict) and decl["parameters"]:
+                fn["parameters"] = decl["parameters"]
+            tools.append({"type": "function", "function": fn})
+    if tools:
+        out["tools"] = tools
+
+    gen = body.get("generationConfig") or body.get("generation_config") or {}
+    if isinstance(gen, dict):
+        if isinstance(gen.get("temperature"), (int, float)):
+            out["temperature"] = gen["temperature"]
+        if isinstance(gen.get("topP", gen.get("top_p")), (int, float)):
+            out["top_p"] = gen.get("topP", gen.get("top_p"))
+        max_out = gen.get("maxOutputTokens", gen.get("max_output_tokens"))
+        if isinstance(max_out, int) and not isinstance(max_out, bool) and max_out > 0:
+            out["max_tokens"] = max_out
+        stop = gen.get("stopSequences", gen.get("stop_sequences"))
+        if isinstance(stop, list) and stop:
+            out["stop"] = stop
+    return out
+
+
+def _gemini_usage_to_oai(usage: Any) -> Optional[dict]:
+    """``usageMetadata`` → OpenAI ``usage`` (cachedContentTokenCount kept)."""
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("promptTokenCount", usage.get("prompt_token_count"))
+    completion = usage.get("candidatesTokenCount", usage.get("candidates_token_count"))
+    total = usage.get("totalTokenCount", usage.get("total_token_count"))
+    cached = usage.get("cachedContentTokenCount", usage.get("cached_content_token_count"))
+    if not any(type(v) is int for v in (prompt, completion, total, cached)):
+        return None
+    out: Dict[str, Any] = {}
+    if type(prompt) is int:
+        out["prompt_tokens"] = prompt
+    if type(completion) is int:
+        out["completion_tokens"] = completion
+    if type(total) is int:
+        out["total_tokens"] = total
+    elif type(prompt) is int and type(completion) is int:
+        out["total_tokens"] = prompt + completion
+    if type(cached) is int and cached > 0:
+        out.setdefault("prompt_tokens_details", {})["cached_tokens"] = cached
+    return out or None
+
+
+def gemini_response_to_oai(resp: dict, *, model: str = "") -> dict:
+    """Gemini ``generateContent`` response → OpenAI chat completion."""
+    out: Dict[str, Any] = {
+        "id": resp.get("responseId") or _new_id("chatcmpl"),
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model or resp.get("modelVersion") or resp.get("model") or "",
+    }
+    cands = resp.get("candidates") or []
+    cand = cands[0] if cands and isinstance(cands[0], dict) else {}
+    content = cand.get("content") or {}
+    texts: List[str] = []
+    calls: List[dict] = []
+    for part in content.get("parts") or []:
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("text"), str) and part["text"]:
+            texts.append(part["text"])
+        call = part.get("functionCall") or part.get("function_call")
+        if isinstance(call, dict):
+            calls.append({"id": _new_id("call"), "type": "function",
+                          "function": {"name": call.get("name") or "tool",
+                                       "arguments": json.dumps(call.get("args") or {},
+                                                               ensure_ascii=False)}})
+    message: Dict[str, Any] = {"role": "assistant", "content": "\n".join(texts) if texts else None}
+    if calls:
+        message["tool_calls"] = calls
+    if message["content"] is None and not calls:
+        message["content"] = ""
+    out["choices"] = [{
+        "index": 0,
+        "message": message,
+        "finish_reason": _FINISH_GEMINI_TO_OAI.get(str(cand.get("finishReason") or "").upper(),
+                                                   "stop"),
+    }]
+    usage = _gemini_usage_to_oai(resp.get("usageMetadata") or resp.get("usage_metadata"))
+    if usage:
+        out["usage"] = usage
+    prompt_feedback = resp.get("promptFeedback") or {}
+    if not cand and prompt_feedback:
+        out["choices"][0]["message"]["content"] = ""
+        out["choices"][0]["finish_reason"] = "content_filter"
+    return out
+
+
+def oai_response_to_gemini(resp: dict, *, model: str = "") -> dict:
+    """OpenAI chat completion → Gemini ``generateContent`` response."""
+    out: Dict[str, Any] = {"responseId": resp.get("id") or _new_id("gem"),
+                           "modelVersion": model or resp.get("model") or ""}
+    choices = resp.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message") or {}
+    parts: List[dict] = []
+    text = _as_text(msg.get("content"))
+    if text:
+        parts.append({"text": text})
+    for tc in msg.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except Exception:
+                args = {"_raw": args}
+        parts.append({"functionCall": {"name": fn.get("name") or "tool", "args": args or {}}})
+    out["candidates"] = [{
+        "index": 0,
+        "content": {"role": "model", "parts": parts},
+        "finishReason": _FINISH_OAI_TO_GEMINI.get(choice.get("finish_reason") or "stop", "STOP"),
+    }]
+    usage = resp.get("usage") or {}
+    if isinstance(usage, dict) and type(usage.get("prompt_tokens")) is int:
+        meta: Dict[str, Any] = {"promptTokenCount": usage.get("prompt_tokens", 0)}
+        if type(usage.get("completion_tokens")) is int:
+            meta["candidatesTokenCount"] = usage["completion_tokens"]
+        if type(usage.get("total_tokens")) is int:
+            meta["totalTokenCount"] = usage["total_tokens"]
+        cached = _cached_tokens_from_oai(usage)
+        if cached:
+            meta["cachedContentTokenCount"] = cached
+        out["usageMetadata"] = meta
+    return out
+
+
+class GeminiToOaiStream:
+    """Gemini SSE → OpenAI ``chat.completion.chunk`` frames."""
+
+    def __init__(self, model: str = ""):
+        self.model = model
+        self.id = _new_id("chatcmpl")
+        self.created = int(time.time())
+        self.sent_role = False
+        self.done = False
+        self.finish: Optional[str] = None
+        self.usage: Optional[dict] = None
+        self._call_index = 0
+
+    def _chunk(self, delta: dict, finish: Optional[str] = None) -> bytes:
+        payload = {"id": self.id, "object": "chat.completion.chunk", "created": self.created,
+                   "model": self.model,
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        return _sse(None, payload)
+
+    def feed(self, event: Optional[str], data: str) -> List[bytes]:
+        if not data or data.strip() in ("[DONE]", ""):
+            return []
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            return []
+        if not isinstance(obj, dict):
+            return []
+        out: List[bytes] = []
+        if not self.sent_role:
+            self.sent_role = True
+            out.append(self._chunk({"role": "assistant", "content": ""}))
+        cands = obj.get("candidates") or []
+        cand = cands[0] if cands and isinstance(cands[0], dict) else {}
+        for part in (cand.get("content") or {}).get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("text"), str) and part["text"]:
+                out.append(self._chunk({"content": part["text"]}))
+            call = part.get("functionCall") or part.get("function_call")
+            if isinstance(call, dict):
+                out.append(self._chunk({"tool_calls": [{
+                    "index": self._call_index,
+                    "id": _new_id("call"),
+                    "type": "function",
+                    "function": {"name": call.get("name") or "tool",
+                                 "arguments": json.dumps(call.get("args") or {},
+                                                         ensure_ascii=False)},
+                }]}))
+                self._call_index += 1
+        usage = _gemini_usage_to_oai(obj.get("usageMetadata") or obj.get("usage_metadata"))
+        if usage:
+            self.usage = usage
+        reason = str(cand.get("finishReason") or "").upper()
+        if reason:
+            self.finish = _FINISH_GEMINI_TO_OAI.get(reason, "stop")
+            out.append(self._chunk({}, self.finish))
+        return out
+
+    def finalize(self) -> List[bytes]:
+        if self.done:
+            return []
+        self.done = True
+        out: List[bytes] = []
+        if self.finish is None:
+            out.append(self._chunk({}, "stop"))
+        if self.usage:
+            out.append(_sse(None, {"id": self.id, "object": "chat.completion.chunk",
+                                   "created": self.created, "model": self.model,
+                                   "choices": [], "usage": self.usage}))
+        out.append(b"data: [DONE]\n\n")
+        return out
+
+
+class OaiToGeminiStream:
+    """OpenAI chunk stream → Gemini SSE frames."""
+
+    def __init__(self, model: str = ""):
+        self.model = model
+        self.done = False
+        self.finish_sent = False
+
+    def _frame(self, parts: List[dict], finish: Optional[str] = None,
+               usage: Optional[dict] = None) -> bytes:
+        cand: Dict[str, Any] = {"index": 0, "content": {"role": "model", "parts": parts}}
+        if finish:
+            cand["finishReason"] = finish
+        payload: Dict[str, Any] = {"candidates": [cand]}
+        if usage:
+            payload["usageMetadata"] = usage
+        return _sse(None, payload)
+
+    def feed(self, event: Optional[str], data: str) -> List[bytes]:
+        if not data or data.strip() in ("[DONE]", ""):
+            return []
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            return []
+        if not isinstance(obj, dict):
+            return []
+        out: List[bytes] = []
+        for choice in obj.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") or {}
+            parts: List[dict] = []
+            if isinstance(delta.get("content"), str) and delta["content"]:
+                parts.append({"text": delta["content"]})
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, str) and args.strip():
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {"_raw": args}
+                parts.append({"functionCall": {"name": fn.get("name") or "tool",
+                                               "args": args if isinstance(args, dict) else {}}})
+            reason = choice.get("finish_reason")
+            finish = _FINISH_OAI_TO_GEMINI.get(reason, "STOP") if reason else None
+            if finish:
+                self.finish_sent = True
+            if parts or finish:
+                out.append(self._frame(parts, finish))
+        usage = obj.get("usage")
+        if isinstance(usage, dict) and type(usage.get("prompt_tokens")) is int:
+            meta: Dict[str, Any] = {"promptTokenCount": usage.get("prompt_tokens", 0)}
+            if type(usage.get("completion_tokens")) is int:
+                meta["candidatesTokenCount"] = usage["completion_tokens"]
+            if type(usage.get("total_tokens")) is int:
+                meta["totalTokenCount"] = usage["total_tokens"]
+            cached = _cached_tokens_from_oai(usage)
+            if cached:
+                meta["cachedContentTokenCount"] = cached
+            out.append(self._frame([], None, meta))
+        return out
+
+    def finalize(self) -> List[bytes]:
+        if self.done:
+            return []
+        self.done = True
+        return [] if self.finish_sent else [self._frame([], "STOP")]
+
+
+def _gemini_via_oai_request(fn):
+    """Chain an inbound-dialect request into Gemini through the OpenAI hub."""
+    def convert(body: dict) -> dict:
+        return oai_request_to_gemini(fn(body))
+    return convert
+
+
+def _gemini_via_oai_response(fn):
+    def convert(obj: dict, *, model: str = "") -> dict:
+        return oai_response_to_gemini(fn(obj, model=model), model=model)
+    return convert
+
+
+def _from_gemini_request(fn):
+    def convert(body: dict) -> dict:
+        return fn(gemini_request_to_oai(body))
+    return convert
+
+
+def _from_gemini_response(fn):
+    def convert(obj: dict, *, model: str = "") -> dict:
+        return fn(gemini_response_to_oai(obj, model=model), model=model)
+    return convert
+
+
+def apply_anthropic_cache_control(body: dict, max_breakpoints: int = 3) -> Tuple[dict, int]:
+    """Attach ``cache_control`` breakpoints to a translated Anthropic request.
+
+    Prompt caching only helps when the markers land on the stable prefix, and a
+    client that speaks OpenAI/Responses never sends any. This walks the three
+    places Anthropic documents — the last system block, the last tool, and the
+    turn before the newest one — and marks at most ``max_breakpoints`` of them.
+
+    A body that already carries ``cache_control`` is returned UNCHANGED: the
+    client's own choice of breakpoints always wins, and re-marking would push a
+    request past Anthropic's four-breakpoint ceiling.
+    """
+    if not isinstance(body, dict):
+        return body, 0
+    if _has_cache_control(body):
+        return body, 0
+
+    added = 0
+    marker = {"type": "ephemeral"}
+
+    def room() -> bool:
+        return added < max_breakpoints
+
+    system = body.get("system")
+    if room() and system:
+        if isinstance(system, str):
+            body["system"] = [{"type": "text", "text": system, "cache_control": dict(marker)}]
+            added += 1
+        elif isinstance(system, list) and system:
+            last = system[-1]
+            if isinstance(last, dict):
+                last.setdefault("cache_control", dict(marker))
+                added += 1
+
+    tools = body.get("tools")
+    if room() and isinstance(tools, list) and tools:
+        last_tool = tools[-1]
+        if isinstance(last_tool, dict):
+            last_tool.setdefault("cache_control", dict(marker))
+            added += 1
+
+    msgs = body.get("messages")
+    if room() and isinstance(msgs, list) and len(msgs) >= 2:
+        # The turn BEFORE the newest one: everything up to here is the stable
+        # prefix, and everything after it is what the request is actually about.
+        prior = msgs[-2]
+        if isinstance(prior, dict):
+            content = prior.get("content")
+            if isinstance(content, str) and content:
+                prior["content"] = [{"type": "text", "text": content,
+                                     "cache_control": dict(marker)}]
+                added += 1
+            elif isinstance(content, list) and content:
+                last_block = content[-1]
+                if isinstance(last_block, dict):
+                    last_block.setdefault("cache_control", dict(marker))
+                    added += 1
+
+    # Nothing above applied (no system prompt, no tools, one short turn). Mark the
+    # newest message instead, so a plain chat still caches its whole prompt rather
+    # than being billed at full price on every turn.
+    if added == 0 and isinstance(msgs, list) and msgs:
+        last = msgs[-1]
+        if isinstance(last, dict):
+            content = last.get("content")
+            if isinstance(content, str) and content:
+                last["content"] = [{"type": "text", "text": content,
+                                    "cache_control": dict(marker)}]
+                added += 1
+            elif isinstance(content, list) and content:
+                last_block = content[-1]
+                if isinstance(last_block, dict) and "cache_control" not in last_block:
+                    last_block["cache_control"] = dict(marker)
+                    added += 1
+    return body, added
+
 
 _REQUEST_MAP = {
     ("anthropic", "openai"): anthropic_request_to_oai,
@@ -1560,6 +2403,13 @@ _REQUEST_MAP = {
     ("openai", "responses"): oai_request_to_responses,
     ("responses", "anthropic"): responses_request_to_anthropic,
     ("responses", "openai"): responses_request_to_oai,
+    # Gemini is reached through the OpenAI hub: one tested hop per direction.
+    ("openai", "gemini"): oai_request_to_gemini,
+    ("gemini", "openai"): gemini_request_to_oai,
+    ("anthropic", "gemini"): _gemini_via_oai_request(anthropic_request_to_oai),
+    ("responses", "gemini"): _gemini_via_oai_request(responses_request_to_oai),
+    ("gemini", "anthropic"): _from_gemini_request(oai_request_to_anthropic),
+    ("gemini", "responses"): _from_gemini_request(oai_request_to_responses),
 }
 
 _RESPONSE_MAP = {
@@ -1569,6 +2419,12 @@ _RESPONSE_MAP = {
     ("openai", "responses"): oai_response_to_responses,
     ("responses", "anthropic"): responses_response_to_anthropic,
     ("responses", "openai"): responses_response_to_oai,
+    ("openai", "gemini"): oai_response_to_gemini,
+    ("gemini", "openai"): gemini_response_to_oai,
+    ("anthropic", "gemini"): _gemini_via_oai_response(anthropic_response_to_oai),
+    ("responses", "gemini"): _gemini_via_oai_response(responses_response_to_oai),
+    ("gemini", "anthropic"): _from_gemini_response(oai_response_to_anthropic),
+    ("gemini", "responses"): _from_gemini_response(oai_response_to_responses),
 }
 
 
@@ -1610,6 +2466,20 @@ def stream_terminated(dialect: str, event: Optional[str], data: str) -> bool:
     _check_dialect("stream", dialect)
     if dialect == "openai":
         return bool(data) and data.strip() == "[DONE]"
+    if dialect == "gemini":
+        # Gemini closes a candidate with a finishReason; there is no sentinel.
+        if not data:
+            return False
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            return False
+        if not isinstance(obj, dict):
+            return False
+        for cand in obj.get("candidates") or []:
+            if isinstance(cand, dict) and cand.get("finishReason"):
+                return True
+        return False
     if dialect == "responses":
         if event in ("response.completed", "response.failed", "response.incomplete"):
             return True
@@ -1690,6 +2560,9 @@ class OaiToResponsesStream:
         self.status = "completed"
         self.incomplete_reason: Optional[str] = None
         self.usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        # Prompt-cache hits, mapped into the Responses usage shape (spec 3).
+        self.cached_tokens: Optional[int] = None
+        self.cache_creation: Optional[int] = None
         self.started = False
         self.done = False
         self.saw_terminal = False
@@ -1764,6 +2637,9 @@ class OaiToResponsesStream:
             self.usage["output_tokens"] = u.get("completion_tokens") or self.usage["output_tokens"]
             self.usage["total_tokens"] = (u.get("total_tokens")
                                           or self.usage["input_tokens"] + self.usage["output_tokens"])
+            cached = _cached_tokens_from_oai(u)
+            if cached is not None:
+                self.cached_tokens = cached
 
         choices = obj.get("choices") or []
         if not choices:
@@ -1873,6 +2749,8 @@ class OaiToResponsesStream:
         env = self._envelope(self.status)
         env["output"] = self._items()
         env["usage"] = dict(self.usage)
+        if self.cached_tokens is not None:
+            env["usage"]["input_tokens_details"] = {"cached_tokens": self.cached_tokens}
         if self.incomplete_reason:
             env["incomplete_details"] = {"reason": self.incomplete_reason}
         name = "response.incomplete" if self.status == "incomplete" else "response.completed"
@@ -2007,6 +2885,9 @@ class ResponsesToOaiStream:
                 outp = ru.get("output_tokens") or 0
                 self.usage = {"prompt_tokens": inp, "completion_tokens": outp,
                               "total_tokens": int(ru.get("total_tokens") or (inp + outp))}
+                cached = _cached_tokens_from_oai(ru)
+                if cached is not None:
+                    self.usage["prompt_tokens_details"] = {"cached_tokens": cached}
             out.extend(self._role())
             terminal = json.loads(self._chunk({}, finish=self.finish).split(b"data: ", 1)[1])
             if self.usage:
@@ -2068,4 +2949,16 @@ def stream_translator(src: str, dst: str, *, model: str = ""):
         return _ChainStream(AnthropicToOaiStream(model), OaiToResponsesStream(model))
     if (src, dst) == ("responses", "anthropic"):
         return _ChainStream(ResponsesToOaiStream(model), OaiToAnthropicStream(model))
+    if (src, dst) == ("gemini", "openai"):
+        return GeminiToOaiStream(model)
+    if (src, dst) == ("openai", "gemini"):
+        return OaiToGeminiStream(model)
+    if (src, dst) == ("gemini", "anthropic"):
+        return _ChainStream(GeminiToOaiStream(model), OaiToAnthropicStream(model))
+    if (src, dst) == ("gemini", "responses"):
+        return _ChainStream(GeminiToOaiStream(model), OaiToResponsesStream(model))
+    if (src, dst) == ("anthropic", "gemini"):
+        return _ChainStream(AnthropicToOaiStream(model), OaiToGeminiStream(model))
+    if (src, dst) == ("responses", "gemini"):
+        return _ChainStream(ResponsesToOaiStream(model), OaiToGeminiStream(model))
     raise ValueError(f"no stream translator for {src!r} -> {dst!r}")

@@ -36,6 +36,10 @@ from .log_safety import (
 from .stream_guard import SSEMonitor, UpstreamStreamError, _MAX_SSE_FRAME_BYTES, buffer_sse, error_sse
 from . import hinglish, webshare
 
+# v3.0.6 spec 4: the exact 503 wording returned when every configured proxy route
+# is out of usable exit IPs and the endpoint has NOT opted into 'direct'.
+PROXY_EXHAUSTED_MESSAGE = "proxy pool exhausted: no usable exit IP; direct fallback disabled"
+
 # ---------------------------------------------------------------------------
 # Dedicated-proxy cooldown.
 #
@@ -122,6 +126,13 @@ def _note_endpoint_reject(tgt, text):
     d = (text or "").lower()
     if any(m in d for m in _EP_COOLDOWN_MARKERS):
         key_failure = _confirms_key_exhaustion(d) or _confirms_key_auth_refusal(d)
+        # v3.0.6: a single-key endpoint is never parked because of a KEY verdict.
+        # There is no spare key to rotate to, so a 402/429/quota phrase says nothing
+        # about the endpoint being unrouteable - parking it here is exactly the
+        # self-inflicted lockout spec 1 removes. Provider-level verdicts (DB down,
+        # no channel for the model) still arm the cooldown as before.
+        if key_failure and _single_key_target(tgt):
+            return
         if key_failure and tgt.get("key_revision") is not None:
             current = db.get_endpoint(tgt["id"])
             if not current or current["key_revision"] != tgt["key_revision"]:
@@ -242,6 +253,26 @@ def _get_dedicated_candidates(tgt, max_needed):
 
     return candidates
 
+def _explicit_direct(tgt):
+    """True only when the operator listed 'direct' in this endpoint's priority list.
+
+    v3.0.6 spec 4: direct egress from this server's IP is an explicit choice, never
+    a fallback. Anything else means the operator asked for a proxy exit, so the
+    gateway must fail loudly instead of quietly reaching the origin from here.
+    """
+    try:
+        priority = json.loads(tgt.get("proxy_priority") or "[]")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(priority, list) and "direct" in priority
+
+
+def _route_unavailable_detail(tgt, detail=""):
+    """Explicit reason no route was available - proxy exhaustion beats generic text."""
+    return (tgt.get("_proxy_unavailable") or tgt.get("_webshare_error")
+            or detail or "No configured proxy route is available")
+
+
 def _resolve_candidates(tgt, attempted_pids, max_needed, attempt_idx=None):
     raw_dedicated = _get_dedicated_candidates(tgt, 99)
     selected_webshare_ids = {p["id"] for p in tgt.get("_webshare_candidates") or []}
@@ -284,6 +315,11 @@ def _resolve_candidates(tgt, attempted_pids, max_needed, attempt_idx=None):
         idx = (attempt_idx if attempt_idx is not None else len(attempted_pids)) % len(retry_pool)
         return [retry_pool[idx]]
 
+    # v3.0.6 spec 4: nothing usable is left. Only an explicit 'direct' entry may
+    # reach the origin from this server's IP; for every other endpoint this is a
+    # hard, named failure. Never silently return a bare candidate here.
+    if not _explicit_direct(tgt):
+        tgt["_proxy_unavailable"] = PROXY_EXHAUSTED_MESSAGE
     return []
 
 
@@ -408,6 +444,13 @@ def _build_client(candidates, timeout, hedge_id=None, *, verify=False):
         raise ProxyConfigurationError("No valid proxy candidates")
     if len(candidates) > 1 and any(c["id"] == "__direct__" for c in candidates):
         raise ProxyConfigurationError("Direct routing cannot be mixed into a proxy race")
+    # v3.0.6 spec 4: a no-proxy connection is only ever allowed for the explicit
+    # 'direct' candidate. Anything with a blank/missing URL would make httpx dial the
+    # origin from this server's IP - the silent direct fallback the spec forbids - so
+    # refuse it here instead of trusting every caller to have filtered it out.
+    if len(candidates) == 1 and candidates[0].get("id") != "__direct__" \
+            and not str(candidates[0].get("url") or "").strip():
+        raise ProxyConfigurationError(PROXY_EXHAUSTED_MESSAGE)
     if len(candidates) > 1:
         hedge_urls = ",".join(c["url"] for c in candidates)
         hdrs = {"x-hedge-proxies": hedge_urls}
@@ -842,6 +885,79 @@ def _clip(text, n=100):
     return out
 
 
+def _json_or_none(raw):
+    """Parse a JSON body for accounting only; never raises, never re-encodes."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError, UnicodeError):
+            return None
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def _usage_log_fields(obj=None, monitor=None):
+    """Token/cache counts for the logs table, from a JSON body or an SSEMonitor.
+
+    Additive only: when an upstream reports nothing, no key is returned and the row
+    keeps the schema defaults. Three dialects name the same numbers differently, so
+    all three shapes are read here instead of at each call site.
+    """
+    if monitor is not None:
+        fields = {}
+        for key, value in (("input_tokens", monitor.input_tokens),
+                           ("cached_tokens", monitor.cached_tokens),
+                           ("cache_creation_tokens", monitor.cache_creation_tokens),
+                           ("output_tokens", monitor.output_tokens)):
+            if isinstance(value, int) and value > 0:
+                fields[key] = value
+        return fields
+    if not isinstance(obj, dict):
+        return {}
+
+    def _as_int(value):
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    usage = obj.get("usage")
+    if not isinstance(usage, dict):
+        usage = obj.get("usageMetadata") or obj.get("usage_metadata")
+    if not isinstance(usage, dict):
+        return {}
+    inp = _as_int(usage.get("input_tokens")) or _as_int(usage.get("prompt_tokens"))
+    if inp is None:
+        inp = _as_int(usage.get("promptTokenCount", usage.get("prompt_token_count")))
+    out = _as_int(usage.get("output_tokens")) or _as_int(usage.get("completion_tokens"))
+    if out is None:
+        out = _as_int(usage.get("candidatesTokenCount", usage.get("candidates_token_count")))
+    cached = _as_int(usage.get("cache_read_input_tokens"))
+    created = _as_int(usage.get("cache_creation_input_tokens"))
+    for bag in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(bag)
+        if not isinstance(details, dict):
+            continue
+        if cached is None:
+            cached = _as_int(details.get("cached_tokens"))
+        if created is None:
+            created = _as_int(details.get("cache_creation_tokens"))
+    if cached is None:
+        cached = _as_int(usage.get("cachedContentTokenCount",
+                                   usage.get("cached_content_token_count")))
+    fields = {}
+    for key, value in (("input_tokens", inp), ("cached_tokens", cached),
+                       ("cache_creation_tokens", created), ("output_tokens", out)):
+        if value and value > 0:
+            fields[key] = value
+    return fields
+
+
 HOP_BY_HOP = {
     "host", "content-length", "connection", "keep-alive", "proxy-authenticate",
     "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
@@ -855,7 +971,15 @@ def _build_upstream_headers(request, upstream_key, kind):
         if k.lower() in HOP_BY_HOP:
             continue
         headers[k] = v
-    if kind == "openai":
+    if kind == "gemini":
+        # Native Gemini auth is a single key header; anything else confuses it.
+        headers = {k: v for k, v in headers.items()
+                   if k.lower() not in ("authorization", "x-api-key")
+                   and not k.lower().startswith("anthropic-")
+                   and not k.lower().startswith("x-stainless-")}
+        headers["x-goog-api-key"] = upstream_key
+        headers["user-agent"] = "claude-cli/2.1.177 (external, cli)"
+    elif kind == "openai":
         # Both OpenAI APIs use Bearer authentication and no Anthropic headers.
         headers = {k: v for k, v in headers.items()
                    if k != "x-api-key" and not k.startswith("anthropic-")}
@@ -1123,6 +1247,15 @@ def _select_key(tgt, keys, failed=None, *, refusal=None, tried=None):
     tried = tried if tried is not None else set()
     if failed is not None:
         tried.add(webshare.key_fingerprint(failed))
+    # v3.0.6 spec 1: a single-key endpoint never rotates and is never parked. The
+    # upstream refusal reaches the client unchanged and the key stays usable, so a
+    # 402/429/quota phrase cannot lock the only key out until the daily reset.
+    # Selection (failed is None) still returns the key even if an older revision
+    # left an exhaustion row behind, which is what makes "stays usable" true.
+    if _single_key_target(dict(tgt, keys=keys)):
+        if failed is not None:
+            return None, "No additional key for this attempt"
+        return (keys[0] if keys else None), ""
     auth_refusal = refusal is not None and _confirms_key_auth_refusal(refusal)
     keys_by_hash = {webshare.key_fingerprint(key): key for key in keys}
     if not eid or "daily_key_reset_ist" not in tgt:
@@ -1170,6 +1303,19 @@ def _key_attempt_target(tgt):
     return dict(tgt, key_revision=db.endpoint_key_attempt_revision(tgt["id"], revision))
 
 
+def _single_key_target(tgt):
+    """True when this endpoint has at most one usable API key.
+
+    v3.0.6 keys off the key COUNT, not on a toggle: with a single key there is
+    nothing to rotate to, so exhaustion/cooldown/lockout marks only create a
+    self-inflicted outage. Callers use this to skip every parking path.
+    """
+    keys = tgt.get("keys")
+    if keys is None:
+        keys = [tgt.get("key", "")]
+    return len([key for key in keys if key is not None]) <= 1
+
+
 def _exhausted_result(detail):
     return detail.startswith("All keys exhausted")
 
@@ -1203,9 +1349,39 @@ def _rotate_past_proxy_rule(tgt, refusal):
 _GENERATION_ROUTES = {"anthropic": "/messages", "openai": "/chat/completions",
                       "responses": "/responses"}
 
+# Gemini's native route carries the model INSIDE the path — there is no
+# /v1beta/models/<model>:generateContent equivalent of "one URL for every model".
+_GEMINI_SUFFIXES = (":generateContent", ":streamGenerateContent",
+                    ":streamgeneratecontent", ":generatecontent")
 
-def _target_url(base, path, mode):
+
+def _gemini_url(base, model, stream):
+    """Build the native Gemini URL for ``model`` from any base the operator saved."""
+    url = urlsplit(base)
+    prefix = url.path.rstrip("/")
+    # An operator may paste any of these as the base URL; all must land on
+    # /v1beta/models/<model>:<method>, never on a doubled path. Strip the model
+    # path first, because ".../v1beta/models/<model>:generateContent" only ends
+    # with "/v1beta" once the model segment is gone.
+    if "/models/" in prefix:
+        prefix = prefix.split("/models/", 1)[0]
+    for suffix in ("/v1beta/models", "/v1/models", "/v1beta", "/v1", "/openai"):
+        if prefix.endswith(suffix):
+            prefix = prefix.removesuffix(suffix)
+            break
+    name = (model or "").strip()
+    if name.startswith("models/"):
+        name = name[len("models/"):]
+    for marker in (":", "?"):
+        name = name.split(marker, 1)[0]
+    route = (":streamGenerateContent?alt=sse" if stream else ":generateContent")
+    return url._replace(path=f"{prefix}/v1beta/models/{name}{route}", query="").geturl()
+
+
+def _target_url(base, path, mode, model=None, stream=False):
     """Join a bare host, API base or full endpoint URL to the upstream route."""
+    if translate.dialect_of_mode(mode) == "gemini":
+        return _gemini_url(base, model, stream)
     url = urlsplit(base)
     prefix = url.path.rstrip("/")
     route = "/" + path.strip("/").removeprefix("v1/")
@@ -1240,7 +1416,13 @@ def _target_headers(request, target, key=None):
     endpoint's next key without rebuilding the target.
     """
     # Responses is an OpenAI-family route: Bearer auth, same header shape.
-    kind = "anthropic" if translate.dialect_of_mode(target["mode"]) == "anthropic" else "openai"
+    # Gemini authenticates with x-goog-api-key and must not receive the OpenAI or
+    # Anthropic credential headers, or it rejects the request as a key conflict.
+    dialect = translate.dialect_of_mode(target["mode"])
+    if dialect == "gemini":
+        key_value = target["key"] if key is None else key
+        return _build_upstream_headers(request, key_value, "gemini")
+    kind = "anthropic" if dialect == "anthropic" else "openai"
     return _build_upstream_headers(request, target["key"] if key is None else key, kind)
 
 
@@ -1529,9 +1711,36 @@ def _strip_sampling_for_target(body_bytes, tgt):
     return json.dumps(d, ensure_ascii=False).encode("utf-8")
 
 
+def _inject_anthropic_cache(body_bytes):
+    """Add prompt-cache breakpoints to an outbound Anthropic body.
+
+    Only ever called for an Anthropic-dialect target. A body that already carries
+    ``cache_control`` (i.e. Claude Code sent its own) is returned byte-identical:
+    re-marking would push it past Anthropic's four-breakpoint limit.
+    """
+    try:
+        obj = json.loads(body_bytes)
+    except Exception:
+        return body_bytes
+    if not isinstance(obj, dict):
+        return body_bytes
+    marked, added = translate.apply_anthropic_cache_control(obj)
+    if not added:
+        return body_bytes
+    return json.dumps(marked, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 async def _prepare_request(body_bytes, client_kind, tgt, log=None):
     """Normalize the upstream dialect, then transliterate its outgoing JSON."""
     body_bytes, format_changed = _xlate_request(body_bytes, client_kind, tgt)
+    # Per-endpoint switch, default ON. Deliberately limited to TRANSLATED bodies:
+    # a client that already speaks Anthropic (Claude Code) manages its own
+    # breakpoints, and rewriting its bytes would silently change a request the
+    # caller shaped on purpose. A translated OpenAI/Responses/Gemini body carries
+    # no markers at all, so without this every token is re-read at full price.
+    if (format_changed and _tgt_kind(tgt) == "anthropic"
+            and _fx("fx_anthropic_cache", tgt, default="1")):
+        body_bytes = _inject_anthropic_cache(body_bytes)
     language_kind = _tgt_kind(tgt) if format_changed else client_kind
     if language_kind == "responses" and tgt.get("strip_cross_resource_responses_ids", 1) in (1, "1"):
         body_bytes = _sanitize_responses_cross_resource(body_bytes)
@@ -2170,8 +2379,8 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
         candidates = await _route_candidates(tgt, tried_proxies, 1, attempt_idx=proxy_attempts,
                                              api_key=api_key, route_state=route_state)
         if not candidates:
-            if not detail or tgt.get("_webshare_error"):
-                detail = tgt.get("_webshare_error") or "No configured proxy route is available"
+            if not detail or tgt.get("_webshare_error") or tgt.get("_proxy_unavailable"):
+                detail = _route_unavailable_detail(tgt)
             last_status = last_status or 503
             break
         p = candidates[0]
@@ -2421,7 +2630,10 @@ async def forward(request, path):
     if require_key and request.method == "GET" and path == "v1/props" and not body:
         return JSONResponse({"ok": True})
     if require_key:
-        ck = request.headers.get("x-api-key", "").strip()
+        # Gemini SDKs authenticate with x-goog-api-key, not x-api-key/Bearer, so a
+        # native Gemini client pointed at this gateway carries only that header.
+        ck = (request.headers.get("x-goog-api-key", "").strip()
+              or request.headers.get("x-api-key", "").strip())
         auth = request.headers.get("authorization", "").strip()
         if not ck and auth.lower().startswith("bearer "):
             ck = auth[7:].strip()
@@ -2454,6 +2666,16 @@ async def forward(request, path):
         req_model = (json.loads(body) or {}).get("model", "")
     except Exception:
         req_model = ""
+    _native_model = ""
+    if not req_model:
+        # Native Gemini carries the model in the URL, not the body:
+        # /v1beta/models/<model>:generateContent
+        _m = re.search(r"models/([^:/?]+)", path)
+        if _m:
+            req_model = _m.group(1)
+    if path.startswith("v1beta"):
+        _m = re.search(r"models/([^:/?]+)", path)
+        _native_model = _m.group(1) if _m else ""
     current_model_log = req_model
     body, blocked_kw, redactions = filters.apply_filters(body)
     if blocked_kw is not None:
@@ -2537,7 +2759,8 @@ async def forward(request, path):
                         break
                     if info_target.get("_blocked_proxy_auth"):
                         return _err("Model discovery requires an HTTPS proxy for proxy authentication or another configured route", 503)
-                    return _err(info_target.get("_webshare_error") or "No configured proxy route is available", 503)
+                    return _err(_route_unavailable_detail(info_target), 503,
+                                "proxy_unavailable" if info_target.get("_proxy_unavailable") else "api_error")
                 tried.add(candidates[0]["id"])
                 info_proxy = candidates[0]["url"] or "direct (no proxy)"
                 try:
@@ -2771,7 +2994,9 @@ async def forward(request, path):
                             detail = str(exc)
                             continue
                         _up_kind = _tgt_kind(tgt) if _xl else "anthropic"
-                        url = _target_url(tgt["base"], path, tgt["mode"])
+                        url = _target_url(tgt["base"], path, tgt["mode"],
+                                          model=_native_model or tgt.get("model_override") or current_model_log,
+                                          stream=True)
                         attempted_pids = set()
                         upstream_rejected = False
                         consecutive_5xx = 0
@@ -2803,7 +3028,7 @@ async def forward(request, path):
                                 tgt, attempted_pids, concurrency, attempt_idx=attempts,
                                 api_key=active_key, route_state=_webshare_route_state)
                             if not candidates:
-                                detail = tgt.get("_webshare_error") or detail
+                                detail = _route_unavailable_detail(tgt, detail)
                                 break
                             # Only the proxies actually used or actually failed are
                             # recorded as attempted (done inside _race_used)  -  burning
@@ -3096,7 +3321,8 @@ async def forward(request, path):
                                 _log(method=request.method, path=path, status=200, proxy=used_url,
                                            attempts=attempts, stream=1, redactions=redactions,
                                            ms=int((time.time() - t0) * 1000), note="ok(buffered)",
-                                           ip=client_ip, model=current_model_log, endpoint=tgt["name"], final=True)
+                                           ip=client_ip, model=current_model_log, endpoint=tgt["name"],
+                                           **_usage_log_fields(obj=res[1]), final=True)
                                 logged = True
                                 return
                             if res[0] == "error_body":
@@ -3417,8 +3643,10 @@ async def forward(request, path):
                 _up_kind = _tgt_kind(tgt) if _xl else _client_kind
                 local_hindi = _fx("fx_translate_language", tgt, default="0")
                 _dialect_path = {"anthropic": "v1/messages", "openai": "v1/chat/completions",
-                                 "responses": "v1/responses"}[_up_kind]
-                url = _target_url(tgt["base"], _dialect_path, translate.mode_of_dialect(_up_kind))
+                                 "responses": "v1/responses", "gemini": "v1beta/models"}[_up_kind]
+                url = _target_url(tgt["base"], _dialect_path, translate.mode_of_dialect(_up_kind),
+                                  model=_native_model or tgt.get("model_override") or current_model_log,
+                                  stream=True)
                 attempted_pids = set()
                 failed_stream_exits = set()
                 consecutive_5xx = 0
@@ -3437,7 +3665,7 @@ async def forward(request, path):
                         tgt, attempted_pids, concurrency, attempt_idx=attempts,
                         api_key=active_key, route_state=_webshare_route_state)
                     if not candidates:
-                        detail = tgt.get("_webshare_error") or detail
+                        detail = _route_unavailable_detail(tgt, detail)
                         break
                     p = candidates[0]
                     pids_before = len(attempted_pids)
@@ -3608,7 +3836,8 @@ async def forward(request, path):
                                    ms=int((time.time() - t0) * 1000),
                                    note=("ok(relay)" if _up_kind == kind
                                          else f"ok(translated {_up_kind}->{kind})"),
-                                   ip=client_ip, model=current_model_log, endpoint=tgt["name"], final=True)
+                                   ip=client_ip, model=current_model_log, endpoint=tgt["name"],
+                                   **_usage_log_fields(monitor=monitor), final=True)
                         return
                     except UpstreamStreamError as exc:
                         # The SSE buffer masks read exceptions in its public error.
@@ -3701,7 +3930,12 @@ async def forward(request, path):
                  note=f"all targets failed: {detail}", ip=client_ip,
                  model=current_model_log, endpoint="", detail=str(detail)[:1500], final=True,
                  api_key_preview=last_used_key_preview)
-            yield error_sse(kind, exhaustion or "All upstream attempts failed. " + sanitize_log_text(detail, _log_secrets),
+            # v3.0.6 spec 4: a named proxy-exhaustion failure is passed through
+            # verbatim, not wrapped in "All upstream attempts failed.".
+            stream_error = exhaustion or (
+                PROXY_EXHAUSTED_MESSAGE if detail == PROXY_EXHAUSTED_MESSAGE
+                else "All upstream attempts failed. " + sanitize_log_text(detail, _log_secrets))
+            yield error_sse(kind, stream_error,
                             error_code="rate_limit_error" if exhaustion else None)
 
         async def _relay_with_logging():
@@ -3752,9 +3986,12 @@ async def forward(request, path):
             # /v1/responses (or vice versa).
             _dialect_path = {"anthropic": "v1/messages",
                              "openai": "v1/chat/completions",
-                             "responses": "v1/responses"}[tgt_kind]
+                             "responses": "v1/responses",
+                             "gemini": "v1beta/models"}[tgt_kind]
             url = _target_url(tgt["base"], _dialect_path,
-                              translate.mode_of_dialect(tgt_kind))
+                              translate.mode_of_dialect(tgt_kind),
+                              model=_native_model or tgt.get("model_override") or current_model_log,
+                              stream=False)
             upstream_rejected = False
             attempted_pids = set()
             consecutive_5xx = 0
@@ -3775,7 +4012,7 @@ async def forward(request, path):
                     tgt, attempted_pids, concurrency, attempt_idx=attempts,
                     api_key=active_key, route_state=_webshare_route_state)
                 if not candidates:
-                    detail = tgt.get("_webshare_error") or detail
+                    detail = _route_unavailable_detail(tgt, detail)
                     break
                 p = candidates[0]
                 pids_before = len(attempted_pids)
@@ -3816,7 +4053,8 @@ async def forward(request, path):
                         _log(method=request.method, path=path, status=status, proxy=used_url,
                                    attempts=attempts, stream=0, redactions=redactions,
                                    ms=int((time.time() - t0) * 1000), note=_note,
-                                   ip=client_ip, model=current_model_log, endpoint=tgt["name"], final=True)
+                                   ip=client_ip, model=current_model_log, endpoint=tgt["name"],
+                                   **_usage_log_fields(obj=_json_or_none(payload)), final=True)
                         clean = redact_response_bytes(payload, _log_secrets)
                         return Response(content=clean, status_code=status, media_type=ct)
                     # Upstream refused (4xx). Before abandoning the provider, see whether
@@ -3924,6 +4162,9 @@ async def forward(request, path):
                    api_key_preview=last_used_key_preview)
         if exhaustion:
             return _err(exhaustion, 429, "rate_limit_error")
+        if detail == PROXY_EXHAUSTED_MESSAGE:
+            # v3.0.6 spec 4: explicit, unmissable proxy-unavailable response.
+            return _err(PROXY_EXHAUSTED_MESSAGE, 503, "proxy_unavailable")
         return _err(f"All proxies failed. {sanitize_log_text(detail, _log_secrets)}", 503)
 
     return await _execute_non_stream()

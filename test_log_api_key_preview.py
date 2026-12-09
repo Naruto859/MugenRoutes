@@ -42,7 +42,9 @@ def test_additive_migration_and_admin_serialization(database):
     db._init(database)
     db.add_log(note="masked", api_key_preview="ABC123...")
     db.add_log(note="invalid preview", api_key_preview="opaque-unit-placeholder")
-    admin = {"x-admin-token": db.get_setting("admin_password")}
+    # The plaintext password is no longer persisted; set one and authenticate with it.
+    db.set_admin_password("unit-test-password-12345")
+    admin = {"x-admin-token": "unit-test-password-12345"}
 
     entries = []
 

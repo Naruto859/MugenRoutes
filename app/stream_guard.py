@@ -47,6 +47,9 @@ class SSEMonitor:
         self.terminal = False
         self.has_output = False
         self.output_tokens = None
+        self.input_tokens = None
+        self.cached_tokens = None
+        self.cache_creation_tokens = None
         self.error = ""
         self.key_refused = ""
         self._key_refusal = key_refusal
@@ -142,6 +145,39 @@ class SSEMonitor:
                 self.output_tokens = int(value)
             except (TypeError, ValueError):
                 self.error = "malformed-stream: invalid output token count"
+        # Token + prompt-cache accounting for the logs table. Kind-agnostic: this
+        # monitors whichever dialect the client is on, and every dialect names the
+        # same three numbers differently.
+        prompt = usage.get("input_tokens", usage.get("prompt_tokens"))
+        if prompt is not None:
+            try:
+                self.input_tokens = int(prompt)
+            except (TypeError, ValueError):
+                pass
+        cached = usage.get("cache_read_input_tokens")
+        if cached is None:
+            for bag in ("prompt_tokens_details", "input_tokens_details"):
+                details = usage.get(bag)
+                if isinstance(details, dict) and details.get("cached_tokens") is not None:
+                    cached = details["cached_tokens"]
+                    break
+        if cached is not None:
+            try:
+                self.cached_tokens = int(cached)
+            except (TypeError, ValueError):
+                pass
+        created = usage.get("cache_creation_input_tokens")
+        if created is None:
+            for bag in ("prompt_tokens_details", "input_tokens_details"):
+                details = usage.get(bag)
+                if isinstance(details, dict) and details.get("cache_creation_tokens") is not None:
+                    created = details["cache_creation_tokens"]
+                    break
+        if created is not None:
+            try:
+                self.cache_creation_tokens = int(created)
+            except (TypeError, ValueError):
+                pass
 
     def observe(self, event, obj):
         event_type = obj.get("type") or event
