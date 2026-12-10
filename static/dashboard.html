@@ -1758,6 +1758,8 @@ function openEndpointSettings(e){
   // do right now; `_default` means no explicit choice is saved yet (model-based).
   const forwardSamplingDefault = e.forward_sampling_default === true || e.forward_sampling === null;
   const forwardSamplingOn = Number(e.forward_sampling_effective ?? e.forward_sampling ?? 1) === 1;
+  // Single-Exit Safe Mode: one upstream request at a time on this endpoint.
+  const serialQueueOn = Number(e.serial_queue_enabled ?? 0) === 1;
   let customProxies = [];
   try { customProxies = JSON.parse(e.custom_proxies || '[]'); } catch(err){}
   if (!Array.isArray(customProxies)) customProxies = [];
@@ -1807,6 +1809,12 @@ function openEndpointSettings(e){
 <div class="fsect">
   <div class="fsect-hd">Request shape</div>
   <div class="field"><div class="meta"><div class="lbl" id="esForwardSamplingLabel">Send temperature &amp; top_p</div><div class="desc">OFF strips <code>temperature</code> and <code>top_p</code> for every model on this endpoint - what gpt-6.x-astra, gpt-6.x-sol and the o-series need. ON forwards them untouched, whatever the model is called.${forwardSamplingDefault ? ' <b>Currently following the model default.</b>' : ''}</div></div><div class="ctrl"><button type="button" class="tg ${forwardSamplingOn?'on':''}" id="esForwardSampling" role="switch" aria-labelledby="esForwardSamplingLabel" aria-checked="${forwardSamplingOn}" style="padding:0"></button></div></div>
+</div>
+
+<div class="fsect">
+  <div class="fsect-hd">Single-Exit Safe Mode</div>
+  <div class="field"><div class="meta"><div class="lbl" id="esSerialQueueLabel">Single-Exit Serial Queue</div><div class="desc">Queues overlapping requests 1-at-a-time on this endpoint with a brief pacing gap to prevent 502/ReadError resets on single-IP proxies. Slower when parallel subagents run, but prevents dropped streams.</div></div><div class="ctrl"><button type="button" class="tg ${serialQueueOn?'on':''}" id="esSerialQueue" role="switch" aria-labelledby="esSerialQueueLabel" aria-checked="${serialQueueOn}" style="padding:0"></button></div></div>
+  <div class="fsect-sub">Turn this ON when this endpoint reaches its provider through ONE fixed exit IP (a static residential proxy, a single VPN or your own server). A single IP serialises streams behind itself anyway and then resets the overflow, which the client sees as a dropped stream. OFF keeps full parallel behaviour, which is correct for endpoints that rotate exits or talk direct.</div>
 </div>
 
 <div class="fsect">
@@ -2284,6 +2292,11 @@ function openEndpointSettings(e){
     toggle.setAttribute('aria-checked', String(toggle.classList.toggle('on')));
   };
 
+  $('#esSerialQueue').onclick = () => {
+    const toggle = $('#esSerialQueue');
+    toggle.setAttribute('aria-checked', String(toggle.classList.toggle('on')));
+  };
+
   // The API-key field is loaded with the MASKED value from /admin/state (\u2022\u2022\u2022\u2022last4);
   // the real key never rides in the bulk state blob. On first reveal, fetch the real
   // secrets for THIS one endpoint from the admin-gated /admin/endpoint/key route and
@@ -2755,6 +2768,7 @@ function openEndpointSettings(e){
       webshare_auto_switch_on_key_change: $('#tgWebshareAuto').classList.contains('on') ? 1 : 0,
       webshare_api_key: $('#esWebshareApiKey').value.trim(),
       strip_cross_resource_responses_ids: $('#esStripResponsesIds').classList.contains('on') ? 1 : 0,
+      serial_queue_enabled: ($('#esSerialQueue') && $('#esSerialQueue').classList.contains('on')) ? 1 : 0,
       forward_sampling: ($('#esForwardSampling') && $('#esForwardSampling').classList.contains('on')) ? 1 : 0,
       extra_keys: JSON.stringify(finalExtraKeys.map(k => k.val)),
       extra_key_indices: finalExtraKeys.map(k => k.savedIndex ?? null),

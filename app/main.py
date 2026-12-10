@@ -534,7 +534,8 @@ async def proxy_add(payload: dict, x_admin_token: str = Header(default="")):
 # ---------------- endpoints (multi-provider failover) ----------------
 def _validated_endpoint_fields(payload):
     fields = {}
-    for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change", "strip_cross_resource_responses_ids"):
+    for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change",
+                  "strip_cross_resource_responses_ids", "serial_queue_enabled"):
         if field in payload:
             if payload[field] not in (True, False, 0, 1, "0", "1"):
                 raise HTTPException(400, f"{field} must be boolean or 0/1")

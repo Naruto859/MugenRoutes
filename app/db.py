@@ -34,6 +34,10 @@ _RECOVERABLE_WEBSHARE_SQL = ("status IN ('unknown','unhealthy') OR "
                             "(status='banned' AND (note='waf' OR note LIKE 'WAF challenge (HTTP %'))")
 
 DEFAULT_SETTINGS = {
+    # Exit scheme for Webshare inventory. HTTP CONNECT on a static exit enforces
+    # a ~60s first-byte ceiling (502 at exactly 61.0s); SOCKS5 carried 300s of
+    # upstream silence cleanly, so it is the default. See app/webshare.py.
+    "webshare_scheme": "socks5h",
     "github_fetcher_enabled": "1",
     "fx_nonstream_keepalive": "1",
     "endpoint": "https://agentrouter.org",       # upstream base; request path is appended
@@ -166,6 +170,12 @@ DEFAULT_SETTINGS = {
     # the LAST provider's 403. 0 = off (old behaviour, burn every proxy).
     "fx_stream_fault_is_endpoint": "1",
     "stream_fault_threshold": "2",
+    # Single-Exit Safe Mode pacing: seconds the one slot is held quiet after a
+    # stream finishes before the next queued stream is allowed onto the exit.
+    # Only consulted for endpoints with `serial_queue_enabled`. 0.75s was
+    # chosen from the observed reset window on the Webshare static exit; clamp
+    # is 0-10 in forwarder._serial_pacing(), so it can be retuned live.
+    "serial_queue_pacing": "0.75",
     # Translate the request/response between OpenAI's chat-completions shape and
     # Anthropic's messages shape when the client and the endpoint speak different
     # dialects. Before this, `_target_url` rewrote the PATH and `_target_headers`
@@ -216,7 +226,8 @@ CREATE TABLE endpoints_new (
     forward_sampling INTEGER,
     strip_cross_resource_responses_ids INTEGER NOT NULL DEFAULT 1,
     daily_key_reset_ist TEXT NOT NULL DEFAULT '00:00',
-    translation_config TEXT DEFAULT ''
+    translation_config TEXT DEFAULT '',
+    serial_queue_enabled INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -480,6 +491,16 @@ def _init(c):
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_flags TEXT DEFAULT ''")
     if "fx_upstream_streaming" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN fx_upstream_streaming INTEGER DEFAULT 1")
+    if "serial_queue_enabled" not in ecols:
+        # Single-exit safe mode (Boss, 2026-12-10). Measured on a Webshare
+        # static-residential exit: six overlapping long streams lost one
+        # (`502 ReadError` x4 -> `503 all targets failed`) and the SAME loss
+        # reproduced with the gateway removed, while latency grew monotonically
+        # 237->397s - i.e. the exit serialises behind one IP and then resets the
+        # overflow. ON = exactly one upstream request/stream per endpoint, FIFO,
+        # with a pacing gap between streams. Default 0 keeps every existing
+        # endpoint's fully-parallel behaviour byte for byte.
+        c.execute("ALTER TABLE endpoints ADD COLUMN serial_queue_enabled INTEGER NOT NULL DEFAULT 0")
     if "forward_sampling" not in ecols:
         # Per-endpoint switch for temperature/top_p (Boss, 2026-11-30):
         #   1 = forward the knobs untouched, 0 = always strip, NULL = model-based
@@ -511,6 +532,8 @@ def _init(c):
         c.execute("ALTER TABLE endpoints ADD COLUMN daily_key_reset_ist TEXT NOT NULL DEFAULT '00:00'")
     if "forward_sampling" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN forward_sampling INTEGER")
+    if "serial_queue_enabled" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN serial_queue_enabled INTEGER NOT NULL DEFAULT 0")
     c.executescript("""
         CREATE TABLE IF NOT EXISTS endpoint_key_state (
             endpoint_id INTEGER PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
@@ -937,15 +960,70 @@ def _recover_webshare_inventory(c, account):
     )
 
 
+def mark_webshare_exit_unhealthy(url, note=""):
+    """Retire a Webshare exit that keeps failing transport checks.
+
+    Nobody marked these before, so a dead exit stayed `status=ok` and the router
+    kept trusting it long after the provider had replaced it.
+    """
+    with _lock, conn() as c:
+        c.execute(
+            "UPDATE proxies SET status='webshare_stale' WHERE url=? AND provider='webshare' "
+            "AND status IN ('ok','unknown','checking')",
+            (url,),
+        )
+
+
+def rewrite_webshare_inventory_scheme(scheme, allowed_schemes=("socks5h", "socks5", "http", "https")):
+    """Point every stored Webshare exit at `scheme`, keeping creds/host/port.
+
+    Rows written before the scheme became configurable are plain http://, which
+    carries the exit's 60s first-byte ceiling. Rewriting them at the source lets
+    the router use the new scheme immediately instead of waiting for the next
+    provider fetch to replace every row. Idempotent; returns rows rewritten.
+    """
+    scheme = (scheme or "").strip().lower()
+    if scheme not in allowed_schemes:
+        return 0
+    rewritten = 0
+    with _lock, conn() as c:
+        rows = c.execute("SELECT url FROM proxies WHERE provider='webshare'").fetchall()
+        for (url,) in rows:
+            if "://" not in url:
+                continue
+            current, rest = url.split("://", 1)
+            if current == scheme:
+                continue
+            new = scheme + "://" + rest
+            # webshare_inventory.url has a FOREIGN KEY onto proxies(url), so the
+            # parent key cannot move while a child still points at the old value.
+            # Retire the children first, move the parent, then re-point them.
+            accounts = [r[0] for r in c.execute(
+                "SELECT account FROM webshare_inventory WHERE url=?", (url,)).fetchall()]
+            c.execute("DELETE FROM webshare_inventory WHERE url=?", (url,))
+            if c.execute("SELECT 1 FROM proxies WHERE url=? LIMIT 1", (new,)).fetchone():
+                # Target already exists, so the stale row is a duplicate.
+                c.execute("DELETE FROM proxies WHERE url=?", (url,))
+            else:
+                c.execute("UPDATE proxies SET url=?, ptype=? WHERE url=?", (new, scheme, url))
+                c.executemany("INSERT OR IGNORE INTO webshare_inventory(account, url) VALUES (?, ?)",
+                              [(account, new) for account in accounts])
+            rewritten += 1
+    return rewritten
+
+
 def upsert_webshare_inventory(proxies, account=""):
     """Commit current provider inventory and clear stale health verdicts on live exits."""
     with _lock, conn() as c:
         c.executemany(
             "INSERT INTO proxies(url, label, ptype, provider, status, exit_ip) "
-            "VALUES (?, 'Webshare', 'http', 'webshare', 'ok', ?) "
+            "VALUES (?, 'Webshare', ?, 'webshare', 'ok', ?) "
             "ON CONFLICT(url) DO UPDATE SET provider='webshare', exit_ip=excluded.exit_ip, "
+            "ptype=excluded.ptype, "
             "status=CASE WHEN proxies.status IN ('unknown','webshare_stale') THEN 'ok' ELSE proxies.status END",
-            [(proxy["url"], proxy["exit_ip"]) for proxy in proxies],
+            [(proxy["url"],
+              proxy["url"].split("://", 1)[0] if "://" in proxy["url"] else "http",
+              proxy["exit_ip"]) for proxy in proxies],
         )
         if account:
             c.execute("INSERT OR IGNORE INTO webshare_inventory_snapshots(account) VALUES (?)", (account,))
@@ -1421,9 +1499,10 @@ def update_endpoint(eid, *, key_revision=None, **fields):
     allowed_ENDPOINT_COLS = {"url", "api_mode", "api_key", "enabled", "priority", "status", "note", "is_primary", "name", "model_override", "failover_trigger_keywords", "endpoint_failover_keywords", "scrape_do_token", "custom_proxies", "proxy_priority", "proxy_fallback", "extra_keys", "key_failover_keywords", "fx_flags", "fx_upstream_streaming", "translation_config"}
     allowed_ENDPOINT_COLS.update({"use_webshare_proxy", "webshare_auto_switch_on_key_change", "webshare_api_key",
                                   "strip_cross_resource_responses_ids", "daily_key_reset_ist",
-                                  "forward_sampling"})
+                                  "forward_sampling", "serial_queue_enabled"})
     fields = {k: v for k, v in fields.items() if k in allowed_ENDPOINT_COLS}
-    for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change", "strip_cross_resource_responses_ids"):
+    for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change",
+                  "strip_cross_resource_responses_ids", "serial_queue_enabled"):
         if field in fields:
             if fields[field] not in (True, False, 0, 1, "0", "1"):
                 raise ValueError(f"{field} must be boolean or 0/1")

@@ -36,8 +36,54 @@ _transport_failed_at = {}
 _transport_lock = threading.Lock()
 _TRANSPORT_FAILURE_LIMIT = 5
 _TRANSPORT_COOLDOWN_SECONDS = 30
+
+# Silence the exit tolerates before it kills the request with its own 502.
+# Measured 2026-12-10 against 94.118.197.185:8650: 55s -> 200, 65s -> 502 at
+# 61.0s. Kept a few seconds under the wall so a failure near it is read as
+# "the exit timed us out", never as "this exit IP is dead".
+_EXIT_FIRST_BYTE_WALL_S = 55
+
+# Webshare serves the same static exit over HTTP CONNECT and SOCKS5. The HTTP
+# path enforces a ~60s first-byte ceiling (measured 2026-12-10: 55s -> 200,
+# 65/80/100s -> 502 at exactly 61.0s), while SOCKS5 carried 70s, 120s, 180s and
+# 300s of upstream silence to a clean 200. So SOCKS5 is the default; the scheme
+# stays selectable for providers or plans that only expose HTTP.
+WEBSHARE_SCHEMES = ("socks5h", "socks5", "http", "https")
+DEFAULT_WEBSHARE_SCHEME = "socks5h"
+
+
+def webshare_scheme():
+    """Configured exit scheme, always one of WEBSHARE_SCHEMES."""
+    try:
+        raw = str(db.get_setting("webshare_scheme", DEFAULT_WEBSHARE_SCHEME) or "").strip().lower()
+    except Exception:
+        raw = DEFAULT_WEBSHARE_SCHEME
+    return raw if raw in WEBSHARE_SCHEMES else DEFAULT_WEBSHARE_SCHEME
+
+
+def apply_scheme(url, scheme=None):
+    """Rewrite a proxy URL's scheme, leaving credentials/host/port untouched."""
+    target = (scheme or webshare_scheme()).strip().lower()
+    if target not in WEBSHARE_SCHEMES:
+        target = DEFAULT_WEBSHARE_SCHEME
+    validated = validate_proxy_url(url)
+    return validate_proxy_url(target + "://" + validated.split("://", 1)[1])
 _INVENTORY_REFRESH_INTERVAL = 60
 _TRANSPORT_REFRESH_INTERVAL = 5
+# Recovery: a replacing provider (Webshare rotates a dead exit under the same
+# plan) hands out a NEW exit IP minutes after the old one dies. Waiting for the
+# 60 s inventory TTL is not enough when every cached exit is dead: the cooldown
+# loop re-arms forever on an IP the provider no longer serves. These knobs make
+# a dead-inventory state self-heal on the request path.
+_RECOVERY_MIN_INTERVAL = 60
+# An exit is "persistently dead" only after it has failed continuously for a
+# whole cooldown cycle *twice over*. A single blip must not spend a control-plane
+# call; two minutes of uninterrupted failure on the same exit means the provider
+# has very likely replaced it. Time-based, not counter-based, so a stale counter
+# from an earlier outage can never trigger a spurious pull.
+_RECOVERY_OUTAGE_SECONDS = 2 * _TRANSPORT_COOLDOWN_SECONDS
+_last_recovery_attempt = {}
+_first_failure_at = {}
 _API_BASE = "https://proxy.webshare.io/api/v2"
 
 
@@ -102,7 +148,16 @@ def _legacy_material(tgt):
         return token, []
 
 
-def note_transport_failure(identity):
+def note_transport_failure(identity, elapsed_s=None):
+    # The Webshare exit answers its OWN 502 ("Bad gateway error: ") when a
+    # request produces no first byte for ~60s; measured 2026-12-10 on
+    # 94.118.197.185:8650 -- 55s of silence passed, 65/80/100s all died at
+    # exactly 61.0s. That is a documented latency ceiling of the exit, not
+    # evidence that the exit IP is broken, so it must not count toward the
+    # cooldown. With a single exit in inventory, five such counts take the only
+    # exit out of service for 30s -- turning a slow upstream into a hard outage.
+    if elapsed_s is not None and elapsed_s >= _EXIT_FIRST_BYTE_WALL_S:
+        return
     with _transport_lock:
         now = time.monotonic()
         failures, until = _transport_health.get(identity, (0, 0))
@@ -110,6 +165,7 @@ def note_transport_failure(identity):
             return
         _transport_failed_at[identity] = now
         failures += 1
+        _first_failure_at.setdefault(identity, now)
         if failures >= _TRANSPORT_FAILURE_LIMIT:
             _transport_health[identity] = (0, now + _TRANSPORT_COOLDOWN_SECONDS)
         else:
@@ -118,6 +174,7 @@ def note_transport_failure(identity):
 
 def note_transport_response(identity):
     with _transport_lock:
+        _first_failure_at.pop(identity, None)
         _, until = _transport_health.get(identity, (0, 0))
         if until and until <= time.monotonic():
             # Keep an expired cooldown available for inventory verification.
@@ -144,14 +201,46 @@ def _inventory_needs_revalidation(account, inventory):
                    for proxy in inventory)
 
 
+_INVENTORY_SCHEME_RECONCILED = False
+
+
+def _reconcile_inventory_scheme():
+    """Rewrite stored exit URLs to the configured scheme, once per process.
+
+    Legacy rows were written as http://, which carries Webshare's 60s first-byte
+    ceiling. Rows are rewritten at the source so the inventory the router reads
+    is correct immediately, instead of waiting for the next provider fetch to
+    happen to replace them.
+    """
+    global _INVENTORY_SCHEME_RECONCILED
+    if _INVENTORY_SCHEME_RECONCILED:
+        return
+    _INVENTORY_SCHEME_RECONCILED = True
+    try:
+        db.rewrite_webshare_inventory_scheme(webshare_scheme(), WEBSHARE_SCHEMES)
+    except Exception:
+        _INVENTORY_SCHEME_RECONCILED = False
+
+
 def _inventory(account, legacy=()):
+    _reconcile_inventory_scheme()
     rows = db.get_webshare_proxies(account) if account else db.get_webshare_proxies()
     if not rows and legacy and (not account or not db.has_webshare_inventory(account)):
         rows = legacy
-    return [dict(candidate, exit_ip=ip) for candidate in normalize_candidates(
-        rows, strict=False
-    ) if candidate.get("enabled", 1) and candidate.get("status") == "ok"
-        and is_webshare_proxy(candidate) and (ip := _exit_ip(candidate))]
+    candidates = []
+    for candidate in normalize_candidates(rows, strict=False):
+        if not (candidate.get("enabled", 1) and candidate.get("status") == "ok"
+                and is_webshare_proxy(candidate)):
+            continue
+        ip = _exit_ip(candidate)
+        if not ip:
+            continue
+        try:
+            url = apply_scheme(candidate["url"])
+        except (TypeError, ValueError):
+            continue
+        candidates.append(dict(candidate, url=url, exit_ip=ip))
+    return candidates
 
 
 async def _fetch_inventory(client, headers):
@@ -175,7 +264,7 @@ async def _fetch_inventory(client, headers):
                 password = re.sub(r"[^\x00-\x7F]+", " ", str(item.get("password") or ""))
                 authority = f"[{host}]" if ":" in host else host
                 auth = quote(username, safe="") + ":" + quote(password, safe="") + "@"
-                url = validate_proxy_url(f"http://{auth}{authority}:{port}")
+                url = validate_proxy_url(f"{webshare_scheme()}://{auth}{authority}:{port}")
                 proxies.append({"url": url, "exit_ip": host})
             except (TypeError, ValueError, ProxyConfigurationError):
                 continue
@@ -273,24 +362,86 @@ def _select(tgt, api_key, candidates, excluded_ids, avoid_ip, account, *, reuse=
         return [selected]
 
 
+async def _recover_inventory(token, account, legacy=()):
+    """Pull a live inventory when the cached exits look dead.
+
+    Deliberately ignores `_inventory_retry_after_failure`: that backoff protects
+    the provider from hammering, but a fully dead inventory is exactly the state
+    where waiting is wrong (Webshare replaces a dead exit under the same plan, so
+    the fix is a fresh list, not patience). `_RECOVERY_MIN_INTERVAL` is the real
+    rate limit.
+    """
+    if not token:
+        return []
+    now = time.monotonic()
+    if now - _inventory_verified_at.get(account, float("-inf")) < _TRANSPORT_REFRESH_INTERVAL:
+        # A successful verification in this very request already told us the
+        # truth; do not ask the provider the same question twice.
+        return _inventory(account, legacy)
+    if now - _last_recovery_attempt.get(account, float("-inf")) < _RECOVERY_MIN_INTERVAL:
+        return _inventory(account, legacy)
+    _last_recovery_attempt[account] = now
+    before = _inventory(account, legacy)
+    try:
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            proxies = await _fetch_inventory(client, {"Authorization": "Token " + token})
+        db.upsert_webshare_inventory(proxies, account)
+    except (httpx.HTTPError, ValueError, TypeError, sqlite3.Error, WebshareRoutingError):
+        _inventory_retry_after_failure[account] = time.monotonic() + _INVENTORY_REFRESH_INTERVAL
+        return _inventory(account, legacy)
+    _inventory_verified_at[account] = time.monotonic()
+    _inventory_retry_after_failure.pop(account, None)
+    fresh = _inventory(account, legacy)
+    live_ids = {proxy["id"] for proxy in fresh}
+    gone = {proxy["id"]: proxy.get("url") for proxy in before if proxy["id"] not in live_ids}
+    with _transport_lock:
+        for identity in list(_transport_failed_at):
+            if identity not in live_ids:
+                _transport_failed_at.pop(identity, None)
+                _transport_health.pop(identity, None)
+    # Retire what the provider stopped serving (the old exit stayed `status=ok`
+    # for hours because nobody ever marked it, so the pool kept trusting it).
+    for url in (u for u in gone.values() if u):
+        try:
+            db.mark_webshare_exit_unhealthy(url)
+        except Exception:
+            pass
+    return fresh
+
+
 async def candidates_for_key(tgt, api_key, excluded_ids=(), avoid_ip=None):
     if not enabled(tgt.get("use_webshare_proxy")):
         return []
     token, account, legacy = _provider_scope(tgt)
     inventory = _inventory(account, legacy)
+    pulled = False
     if token and _inventory_needs_revalidation(account, inventory):
         try:
             await _refresh_inventory(token, account, verify_transport=True, legacy=legacy)
         except WebshareUnavailableError:
             # A failed control-plane request should still allow a cached data-plane probe.
             pass
+        pulled = True  # at most one control-plane call per request
         inventory = _inventory(account, legacy)
+    # Dead-inventory recovery: the cache holds exits but none of them is usable
+    # (all cooling down, or all already failed at least once). Pull a live list
+    # *before* selection so a replaced exit cannot hold the router in a 30 s
+    # cooldown loop against an IP the provider has already retired.
+    now_mono = time.monotonic()
+    burned_out = any(now_mono - _first_failure_at.get(proxy["id"], now_mono) >= _RECOVERY_OUTAGE_SECONDS
+                     for proxy in inventory)
+    if token and not pulled and (not inventory or (not _healthy_inventory(inventory) and burned_out)):
+        inventory = await _recover_inventory(token, account, legacy) or inventory
     selected = _select(tgt, api_key, inventory, excluded_ids, avoid_ip, account)
     if selected:
         return selected
-    if token and (not excluded_ids or not inventory):
+    # Nothing usable from the cache: re-sync before reusing an exit so a key
+    # rotation never lands on a stale address. TTL-gated inside the helper.
+    if token and not pulled and (not excluded_ids or not inventory):
         try:
-            await _refresh_inventory(token, account, revalidate=bool(inventory) or db.has_webshare_inventory(account))
+            await _refresh_inventory(token, account,
+                                     revalidate=bool(inventory) or db.has_webshare_inventory(account))
+            pulled = True
         except WebshareUnavailableError:
             if not inventory:
                 raise

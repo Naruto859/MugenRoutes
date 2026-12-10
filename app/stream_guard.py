@@ -45,6 +45,7 @@ class SSEMonitor:
         self.kind = kind
         self.secrets = secrets
         self.terminal = False
+        self.incomplete = False
         self.has_output = False
         self.output_tokens = None
         self.input_tokens = None
@@ -111,8 +112,12 @@ class SSEMonitor:
         if event or data:
             self._bare_json = None
         if not data:
-            if event in ("error", "response.failed", "response.incomplete"):
+            if event in ("error", "response.failed"):
                 self.error = "in-stream error: " + event
+                self._remember("event: " + event)
+            elif event == "response.incomplete":
+                # Legitimate terminal event (e.g. max_output_tokens reached).
+                self.incomplete = True
                 self._remember("event: " + event)
             return
         payload = "\n".join(data)
@@ -182,17 +187,30 @@ class SSEMonitor:
     def observe(self, event, obj):
         event_type = obj.get("type") or event
         response = obj.get("response")
-        failed = event_type in ("error", "response.failed", "response.incomplete")
-        failed = failed or event in ("error", "response.failed", "response.incomplete")
+        # `response.incomplete` is a legitimate TERMINAL state per the OpenAI
+        # Responses spec (e.g. incomplete_details.reason == "max_output_tokens").
+        # Classifying it as a transport fault made the router burn its whole
+        # retry budget on a deterministic answer the client can consume.
+        incomplete = event_type == "response.incomplete" or event == "response.incomplete"
+        if isinstance(response, dict) and response.get("status") == "incomplete":
+            incomplete = True
+        failed = event_type in ("error", "response.failed")
+        failed = failed or event in ("error", "response.failed")
         failed = failed or bool(obj.get("error"))
         if isinstance(response, dict):
-            failed = failed or bool(response.get("error")) or response.get("status") in (
-                "failed", "incomplete", "cancelled",
-            )
+            failed = failed or bool(response.get("error")) or response.get(
+                "status") in ("failed", "cancelled")
         if failed:
             self.error = "in-stream error: " + str(event_type or "error")
             if self._key_refusal:
                 self.key_refused = self._key_refusal(obj, event)
+            return
+        if incomplete:
+            self.incomplete = True
+            self.terminal = True
+            if isinstance(response, dict):
+                self._usage(response)
+                self.has_output = self.has_output or _has_output(response.get("output"))
             return
         if self.kind == "responses":
             if event_type == "response.completed":
@@ -229,7 +247,8 @@ class SSEMonitor:
             return
         self._usage(obj)
         if self.kind == "responses":
-            self.terminal = obj.get("status") == "completed"
+            self.terminal = obj.get("status") in ("completed", "incomplete")
+            self.incomplete = self.incomplete or obj.get("status") == "incomplete"
             self.has_output = _has_output(obj.get("output"))
         elif self.kind == "openai":
             choices = obj.get("choices") or []
@@ -264,6 +283,12 @@ class SSEMonitor:
         elif self._pending.strip() or any(
                 line.startswith((b"event:", b"data:")) for line in self._lines):
             reason = "truncated-stream: unfinished SSE frame"
+        elif self.incomplete:
+            # The upstream declared a terminal `response.incomplete`. It may carry
+            # reasoning-only output (the budget went to encrypted reasoning), so
+            # the visible-output gate must not fire and re-trigger a retry storm
+            # on a deterministic answer. The client sees the real status.
+            return
         elif not self.terminal:
             reason = "incomplete-stream: no terminal completion/done event"
         elif self.output_tokens is not None and self.output_tokens <= 0:

@@ -34,7 +34,7 @@ from .log_safety import (
     sanitize_log_fields, sanitize_log_text,
 )
 from .stream_guard import SSEMonitor, UpstreamStreamError, _MAX_SSE_FRAME_BYTES, buffer_sse, error_sse
-from . import hinglish, webshare
+from . import hinglish, webshare, serial_queue
 
 # v3.0.6 spec 4: the exact 503 wording returned when every configured proxy route
 # is out of usable exit IPs and the endpoint has NOT opted into 'direct'.
@@ -539,12 +539,16 @@ def _used_candidate(candidates, used_url):
     return next((c for c in candidates if c["url"] == used_url), {})
 
 
-def _note_webshare_outcome(candidates, used_url, response=None, error=None):
+def _note_webshare_outcome(candidates, used_url, response=None, error=None, elapsed=None):
     candidate = _used_candidate(candidates, used_url)
     if webshare.is_webshare_proxy(candidate):
         if (isinstance(error, _WEBSHARE_TRANSPORT_ERRORS)
                 and (response is None or response.is_success)):
-            webshare.note_transport_failure(candidate["id"])
+            # `elapsed` lets the exit distinguish "this IP is dead" from "we were
+            # silent past its 60s first-byte wall", which is a latency ceiling
+            # and must not cool the exit down. Callers that cannot supply it
+            # behave exactly as before.
+            webshare.note_transport_failure(candidate["id"], elapsed)
         elif response is not None:
             webshare.note_transport_response(candidate["id"])
 
@@ -713,6 +717,22 @@ _REQUEST_FATAL_MARKERS = (
     "request entity too large",
     "input length and `max_tokens` exceed",
 )
+
+
+def _serial_pacing():
+    """Seconds the single-exit slot is held quiet after a stream finishes.
+
+    Measured on the Webshare static-residential exit (2026-12-10): the exit is a
+    single IP and resets the connection when a second stream opens while the
+    previous one is still tearing down. Sub-second is enough for the FIN/RST to
+    clear; 0.75s was chosen from the observed reset window. Dashboard-editable
+    so it can be retuned without a restart.
+    """
+    try:
+        v = float(db.get_setting("serial_queue_pacing", "0.75") or 0.75)
+    except (TypeError, ValueError):
+        v = 0.75
+    return max(0.0, min(v, 10.0))
 
 
 def _fx(key, tgt=None, default="1"):
@@ -1164,6 +1184,11 @@ def _targets(s):
             # Per-endpoint sampling switch: 1 forward temperature/top_p, 0 always
             # strip, None = model-based default (see _forward_sampling).
             "forward_sampling": e.get("forward_sampling"),
+            # Single-Exit Safe Mode (2026-12-10): 1 = every upstream request for
+            # this endpoint goes through one FIFO gate, so a single-IP exit never
+            # sees two overlapping streams. 0/absent = fully parallel (unchanged
+            # behaviour for every pre-existing endpoint).
+            "serial_queue_enabled": int(e.get("serial_queue_enabled") or 0),
             "fx_upstream_streaming": 0 if e.get("fx_upstream_streaming") in (0, "0") else None,
             "strip_cross_resource_responses_ids": e.get("strip_cross_resource_responses_ids", 1),
             "daily_key_reset_ist": e.get("daily_key_reset_ist", "00:00"),
@@ -3296,8 +3321,16 @@ async def forward(request, path):
                                 finally:
                                     _note_webshare_outcome(candidates, used, response, transport_error)
 
-                            task = asyncio.ensure_future(consume())
+                            # Everything that can raise is done BEFORE the slot is
+                            # taken, so there is no window where we hold the slot
+                            # but never reach the `finally` that frees it.
                             ping_int = float(db.get_setting("keepalive_ping_interval", "10.0") or 10.0)
+                            # Single-Exit Safe Mode: hold this endpoint's only slot
+                            # for the whole upstream exchange. Acquired before the
+                            # request is sent, so queue wait never counts against
+                            # the upstream TTFB/read timeout.
+                            serial_token = await serial_queue.acquire_slot(tgt, _serial_pacing())
+                            task = asyncio.ensure_future(consume())
                             # keepalive: ping the client ~every 10s while buffering upstream
                             try:
                                 while not task.done():
@@ -3310,6 +3343,11 @@ async def forward(request, path):
                                     task.cancel()
                                     with suppress(asyncio.CancelledError):
                                         await task
+                                # Released after the upstream exchange is fully
+                                # over (this finally also runs on client
+                                # disconnect and cancellation), so the queue can
+                                # never deadlock.
+                                await serial_queue.release_slot(serial_token, _serial_pacing())
                             _ensure_progress(candidates, attempted_pids, pids_before)
                             used_url = res[-1] or p["url"]
                             last_proxy = used_url
@@ -3678,7 +3716,13 @@ async def forward(request, path):
                     transport_error = None
                     attempt_target = _key_attempt_target(tgt)
                     monitor = None
+                    serial_token = None
                     try:
+                        # Single-Exit Safe Mode: take this endpoint's one slot
+                        # BEFORE the client is built, so queue wait can never be
+                        # charged against the upstream TTFB/read timeout (that
+                        # clock starts when the request is actually sent).
+                        serial_token = await serial_queue.acquire_slot(tgt, _serial_pacing())
                         client = _build_client(candidates, timeout, hedge_id)
                         req = client.build_request("POST", url, headers=theaders, content=up_body)
                         record_attempt(active_key)
@@ -3895,7 +3939,11 @@ async def forward(request, path):
                                  ip=client_ip, model=current_model_log, endpoint=tgt["name"], final=True)
                             return
                         _mark_used_bad(candidates, used_url, type(e).__name__)
-                        _log(method=request.method, path=path, status=502, proxy=used_url, attempts=attempts, stream=1, redactions=redactions, ms=int((time.time() - t0) * 1000), note=f"retry failed: {detail}", ip=client_ip, model=current_model_log, endpoint=tgt["name"])
+                        # Carries the actual exception text into the `detail` column. It is
+                        # passed as a keyword only, never folded into `detail` above, because
+                        # that string is keyword-matched for failover and a stray "501" in a
+                        # repr once triggered a false provider switch (2026-09-02).
+                        _log(method=request.method, path=path, status=502, proxy=used_url, attempts=attempts, stream=1, redactions=redactions, ms=int((time.time() - t0) * 1000), note=f"retry failed: {detail}", detail=repr(e)[:400], ip=client_ip, model=current_model_log, endpoint=tgt["name"])
                         fail_kws = [k.strip() for k in tgt.get("failover_trigger_keywords", "500,501,502,503,504,524,RemoteProtocolError").split(",") if k.strip()]
                         # This arm is reached only from `except Exception`  -  i.e. the
                         # request never got an HTTP answer, so it is transport by
@@ -3913,7 +3961,8 @@ async def forward(request, path):
                             await _retry_backoff(attempts)
                         continue
                     finally:
-                        _note_webshare_outcome(candidates, used_url, r, transport_error)
+                        _note_webshare_outcome(candidates, used_url, r, transport_error,
+                                               elapsed=time.time() - t0)
                         if r is not None:
                             try:
                                 await r.aclose()
@@ -3924,6 +3973,12 @@ async def forward(request, path):
                                 await client.aclose()
                             except Exception:
                                 pass
+                        # Released last, and after the upstream connection is
+                        # closed: the pacing gap then gives the single exit time
+                        # to settle before the next queued stream opens on it.
+                        # Never raises, so a client disconnect or cancellation
+                        # cannot strand the queue.
+                        await serial_queue.release_slot(serial_token, _serial_pacing())
             exhaustion = _fleet_key_exhaustion(eligible_targets)
             _log(method=request.method, path=path, status=429 if exhaustion else 503, proxy="", attempts=attempts,
                  stream=1, redactions=redactions, ms=int((time.time() - t0) * 1000),
@@ -4019,9 +4074,16 @@ async def forward(request, path):
                 attempts += 1
                 attempt_key_preview = ""
                 attempt_target = _key_attempt_target(tgt)
-                res = await _consume_assemble(candidates, url, theaders, up_body, timeout,
-                                              tgt_kind, attempted_pids, tgt,
-                                              on_attempt=lambda: record_attempt(active_key))
+                # Single-Exit Safe Mode: serialise every upstream exchange on an
+                # endpoint that opted in. Queue wait happens before the request
+                # is sent, so it never counts against the upstream timeout.
+                serial_token = await serial_queue.acquire_slot(tgt, _serial_pacing())
+                try:
+                    res = await _consume_assemble(candidates, url, theaders, up_body, timeout,
+                                                  tgt_kind, attempted_pids, tgt,
+                                                  on_attempt=lambda: record_attempt(active_key))
+                finally:
+                    await serial_queue.release_slot(serial_token, _serial_pacing())
                 _ensure_progress(candidates, attempted_pids, pids_before)
                 # The proxy that actually carried the request  -  with hedging this is the
                 # race winner, not necessarily candidates[0]. Logs used to name the wrong
