@@ -45,6 +45,7 @@ import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 __all__ = [
+    "DEFAULT_ANTHROPIC_MAX_TOKENS",
     "detect_client_shape",
     "needs_translation",
     "oai_request_to_anthropic",
@@ -111,6 +112,22 @@ def detect_client_shape(path: str, body: Optional[dict] = None) -> str:
 
 
 DIALECTS = ("anthropic", "openai", "responses", "gemini")
+DEFAULT_ANTHROPIC_MAX_TOKENS = 16384
+
+
+def _extract_positive_int(body: dict, *keys: str) -> int:
+    """Return the first positive integer value among ``keys``, else 0."""
+    for k in keys:
+        v = body.get(k)
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            continue
+        if iv > 0:
+            return iv
+    return 0
 
 # Endpoint api_mode values (db column) -> dialect name.
 _MODE_TO_DIALECT = {
@@ -301,7 +318,11 @@ def _require_single_chat_choice(body):
         raise ValueError("The destination supports one choice per request")
 
 
-def oai_request_to_anthropic(body: dict) -> dict:
+def oai_request_to_anthropic(
+    body: dict,
+    *,
+    default_max_tokens: int = DEFAULT_ANTHROPIC_MAX_TOKENS,
+) -> dict:
     """Translate an OpenAI chat-completions request into an Anthropic one.
 
     Notable mappings:
@@ -309,8 +330,8 @@ def oai_request_to_anthropic(body: dict) -> dict:
       * ``assistant.tool_calls`` → ``tool_use`` content blocks.
       * ``role: "tool"`` messages → ``tool_result`` blocks, merged into a
         single user turn when consecutive (Anthropic requires that).
-      * ``max_tokens`` is REQUIRED by Anthropic; OpenAI's is optional, so a
-        default is supplied rather than sending an invalid request.
+      * ``max_tokens`` is REQUIRED by Anthropic; OpenAI's is optional, so
+        ``default_max_tokens`` (default ``16384``) is supplied when omitted.
     """
     out: Dict[str, Any] = {}
     if body.get("model"):
@@ -405,12 +426,13 @@ def oai_request_to_anthropic(body: dict) -> dict:
 
     # Anthropic REQUIRES max_tokens.
     _require_single_chat_choice(body)
-    mt = body.get("max_completion_tokens") or body.get("max_tokens")
-    try:
-        mt = int(mt) if mt else 0
-    except (TypeError, ValueError):
-        mt = 0
-    out["max_tokens"] = mt if mt > 0 else 4096
+    mt = _extract_positive_int(body, "max_completion_tokens", "max_tokens", "max_output_tokens")
+    fallback = (
+        default_max_tokens
+        if isinstance(default_max_tokens, int) and not isinstance(default_max_tokens, bool) and default_max_tokens > 0
+        else DEFAULT_ANTHROPIC_MAX_TOKENS
+    )
+    out["max_tokens"] = mt if mt > 0 else fallback
 
     for src, dst in (("temperature", "temperature"), ("top_p", "top_p"),
                      ("stream", "stream")):
@@ -543,8 +565,9 @@ def anthropic_request_to_oai(body: dict) -> dict:
         msgs.extend(pending_tools)
 
     out["messages"] = msgs
-    if body.get("max_tokens"):
-        out["max_tokens"] = body["max_tokens"]
+    mt = _extract_positive_int(body, "max_tokens", "max_completion_tokens", "max_output_tokens")
+    if mt > 0:
+        out["max_tokens"] = mt
     for k in ("temperature", "top_p", "stream"):
         if body.get(k) is not None:
             out[k] = body[k]
@@ -1298,11 +1321,7 @@ def responses_request_to_oai(body: dict) -> dict:
     flush_calls()
     out["messages"] = msgs
 
-    mt = body.get("max_output_tokens") or body.get("max_tokens")
-    try:
-        mt = int(mt) if mt else 0
-    except (TypeError, ValueError):
-        mt = 0
+    mt = _extract_positive_int(body, "max_output_tokens", "max_completion_tokens", "max_tokens")
     if mt > 0:
         out["max_tokens"] = mt
 
@@ -1456,11 +1475,7 @@ def oai_request_to_responses(body: dict) -> dict:
     out["input"] = items
 
     _require_single_chat_choice(body)
-    mt = body.get("max_completion_tokens") or body.get("max_tokens")
-    try:
-        mt = int(mt) if mt else 0
-    except (TypeError, ValueError):
-        mt = 0
+    mt = _extract_positive_int(body, "max_completion_tokens", "max_tokens", "max_output_tokens")
     if mt > 0:
         out["max_output_tokens"] = mt
 
@@ -1513,9 +1528,16 @@ def anthropic_request_to_responses(body: dict) -> dict:
     return oai_request_to_responses(anthropic_request_to_oai(body))
 
 
-def responses_request_to_anthropic(body: dict) -> dict:
+def responses_request_to_anthropic(
+    body: dict,
+    *,
+    default_max_tokens: int = DEFAULT_ANTHROPIC_MAX_TOKENS,
+) -> dict:
     """Responses request → Anthropic messages request (via the chat shape)."""
-    return oai_request_to_anthropic(responses_request_to_oai(body))
+    return oai_request_to_anthropic(
+        responses_request_to_oai(body),
+        default_max_tokens=default_max_tokens,
+    )
 
 
 def oai_response_to_responses(resp: dict, *, model: str = "") -> dict:
@@ -1920,8 +1942,8 @@ def oai_request_to_gemini(body: dict) -> dict:
         gen["temperature"] = body["temperature"]
     if isinstance(body.get("top_p"), (int, float)):
         gen["topP"] = body["top_p"]
-    max_out = body.get("max_completion_tokens", body.get("max_tokens"))
-    if isinstance(max_out, int) and not isinstance(max_out, bool) and max_out > 0:
+    max_out = _extract_positive_int(body, "max_completion_tokens", "max_tokens", "max_output_tokens")
+    if max_out > 0:
         gen["maxOutputTokens"] = max_out
     stop = body.get("stop")
     if isinstance(stop, str) and stop:
@@ -2308,8 +2330,8 @@ def _gemini_via_oai_response(fn):
 
 
 def _from_gemini_request(fn):
-    def convert(body: dict) -> dict:
-        return fn(gemini_request_to_oai(body))
+    def convert(body: dict, **kwargs) -> dict:
+        return fn(gemini_request_to_oai(body), **kwargs)
     return convert
 
 
@@ -2434,7 +2456,13 @@ def _check_dialect(name: str, value: str) -> str:
     return value
 
 
-def request_to(src: str, dst: str, body: dict) -> dict:
+def request_to(
+    src: str,
+    dst: str,
+    body: dict,
+    *,
+    default_max_tokens: int = DEFAULT_ANTHROPIC_MAX_TOKENS,
+) -> dict:
     """Translate a REQUEST body from dialect ``src`` to dialect ``dst``.
 
     Identity is a passthrough that returns the SAME object — never a
@@ -2444,7 +2472,10 @@ def request_to(src: str, dst: str, body: dict) -> dict:
     _check_dialect("target", dst)
     if src == dst:
         return body
-    return _REQUEST_MAP[(src, dst)](body)
+    fn = _REQUEST_MAP[(src, dst)]
+    if dst == "anthropic":
+        return fn(body, default_max_tokens=default_max_tokens)
+    return fn(body)
 
 
 def response_to(src: str, dst: str, obj: dict, *, model: str = "") -> dict:

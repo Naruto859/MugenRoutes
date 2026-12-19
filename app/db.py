@@ -224,6 +224,7 @@ CREATE TABLE endpoints_new (
     fx_flags TEXT DEFAULT '',
     fx_upstream_streaming INTEGER DEFAULT 1,
     forward_sampling INTEGER,
+    max_output_tokens INTEGER,
     strip_cross_resource_responses_ids INTEGER NOT NULL DEFAULT 1,
     daily_key_reset_ist TEXT NOT NULL DEFAULT '00:00',
     translation_config TEXT DEFAULT '',
@@ -512,6 +513,8 @@ def _init(c):
         c.execute("UPDATE endpoints SET forward_sampling=0 "
                   "WHERE lower(COALESCE(model_override,'')) LIKE '%astra%' "
                   "OR lower(COALESCE(model_override,'')) LIKE '%-sol%'")
+    if "max_output_tokens" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN max_output_tokens INTEGER")
 
     _drop_endpoint_url_unique(c)
 
@@ -532,6 +535,8 @@ def _init(c):
         c.execute("ALTER TABLE endpoints ADD COLUMN daily_key_reset_ist TEXT NOT NULL DEFAULT '00:00'")
     if "forward_sampling" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN forward_sampling INTEGER")
+    if "max_output_tokens" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN max_output_tokens INTEGER")
     if "serial_queue_enabled" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN serial_queue_enabled INTEGER NOT NULL DEFAULT 0")
     c.executescript("""
@@ -1457,7 +1462,24 @@ def webshare_replacement_error(plan_id, error=None):
         return row[0] if row else ""
 
 
-def add_endpoint(url, api_mode="anthropic_messages", api_key="", model_override="", name=""):
+def _normalize_max_output_tokens(value):
+    """Parse an optional endpoint max_output_tokens setting (None/blank = Auto)."""
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_output_tokens must be a positive integer or null")
+    try:
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError
+        iv = int(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        raise ValueError("max_output_tokens must be a positive integer or null") from None
+    if iv < 1:
+        raise ValueError("max_output_tokens must be a positive integer or null")
+    return iv
+
+
+def add_endpoint(url, api_mode="anthropic_messages", api_key="", model_override="", name="", max_output_tokens=None):
     """Insert an endpoint and return (added, endpoint_id).
 
     The same url may be added repeatedly \u2014 one row per API key, since providers meter
@@ -1467,6 +1489,7 @@ def add_endpoint(url, api_mode="anthropic_messages", api_key="", model_override=
     The old return value was `c.total_changes`, which counts every change since the
     connection was opened, so the API answered things like {"added": 11990}.
     """
+    max_out = _normalize_max_output_tokens(max_output_tokens)
     with _lock:
         c = conn()
         count = c.execute("SELECT COUNT(*) FROM endpoints").fetchone()[0]
@@ -1477,9 +1500,9 @@ def add_endpoint(url, api_mode="anthropic_messages", api_key="", model_override=
         low = (model_override or "").lower()
         forward_sampling = 0 if ("astra" in low or "-sol" in low) else 1
         cur = c.execute(
-            "INSERT INTO endpoints(url, api_mode, api_key, model_override, priority, is_primary, name, forward_sampling) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (url, api_mode, api_key, model_override, nxt, is_primary, name or "", forward_sampling))
+            "INSERT INTO endpoints(url, api_mode, api_key, model_override, priority, is_primary, name, forward_sampling, max_output_tokens) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (url, api_mode, api_key, model_override, nxt, is_primary, name or "", forward_sampling, max_out))
         c.commit()
         return (1 if cur.rowcount else 0), cur.lastrowid
 
@@ -1499,7 +1522,7 @@ def update_endpoint(eid, *, key_revision=None, **fields):
     allowed_ENDPOINT_COLS = {"url", "api_mode", "api_key", "enabled", "priority", "status", "note", "is_primary", "name", "model_override", "failover_trigger_keywords", "endpoint_failover_keywords", "scrape_do_token", "custom_proxies", "proxy_priority", "proxy_fallback", "extra_keys", "key_failover_keywords", "fx_flags", "fx_upstream_streaming", "translation_config"}
     allowed_ENDPOINT_COLS.update({"use_webshare_proxy", "webshare_auto_switch_on_key_change", "webshare_api_key",
                                   "strip_cross_resource_responses_ids", "daily_key_reset_ist",
-                                  "forward_sampling", "serial_queue_enabled"})
+                                  "forward_sampling", "max_output_tokens", "serial_queue_enabled"})
     fields = {k: v for k, v in fields.items() if k in allowed_ENDPOINT_COLS}
     for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change",
                   "strip_cross_resource_responses_ids", "serial_queue_enabled"):
@@ -1515,6 +1538,8 @@ def update_endpoint(eid, *, key_revision=None, **fields):
             fields["forward_sampling"] = int(value)
         else:
             raise ValueError("forward_sampling must be 0, 1 or null")
+    if "max_output_tokens" in fields:
+        fields["max_output_tokens"] = _normalize_max_output_tokens(fields["max_output_tokens"])
     if "daily_key_reset_ist" in fields and (not isinstance(fields["daily_key_reset_ist"], str)
             or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", fields["daily_key_reset_ist"])):
         raise ValueError("Daily key reset time must be HH:MM IST")

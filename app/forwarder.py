@@ -98,6 +98,38 @@ def _ded_cooldown_sec():
 # ---------------------------------------------------------------------------
 _EP_COOLDOWN = {}
 _EP_KEY_COOLDOWN = set()
+_EP_MAX_OUTPUT_CAP = {}
+
+
+def clear_endpoint_max_output_cap(eid):
+    """Clear any learned in-memory max_tokens cap for an endpoint."""
+    _EP_MAX_OUTPUT_CAP.pop(eid, None)
+
+
+def _positive_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        iv = int(value)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv > 0 else None
+
+
+def _endpoint_max_output_tokens(tgt):
+    return _positive_int((tgt or {}).get("max_output_tokens"))
+
+
+def _learned_max_output_cap(tgt):
+    eid = (tgt or {}).get("id")
+    if not eid:
+        return None
+    return _positive_int(_EP_MAX_OUTPUT_CAP.get(eid))
+
+
+def _effective_max_output_cap(tgt):
+    caps = [c for c in (_endpoint_max_output_tokens(tgt), _learned_max_output_cap(tgt)) if c is not None]
+    return min(caps) if caps else None
 
 # Failures that are properties of the ENDPOINT and will repeat immediately.
 # Deliberately excludes size/context refusals (a property of the payload, so the
@@ -1184,6 +1216,7 @@ def _targets(s):
             # Per-endpoint sampling switch: 1 forward temperature/top_p, 0 always
             # strip, None = model-based default (see _forward_sampling).
             "forward_sampling": e.get("forward_sampling"),
+            "max_output_tokens": e.get("max_output_tokens"),
             # Single-Exit Safe Mode (2026-12-10): 1 = every upstream request for
             # this endpoint goes through one FIFO gate, so a single-IP exit never
             # sees two overlapping streams. 0/absent = fully parallel (unchanged
@@ -1635,7 +1668,9 @@ def _xlate_request(body_bytes, client_kind, tgt):
             f"{client_kind}->{_tgt_kind(tgt)} request translation requires a JSON object"
         )
     try:
-        out = translate.request_to(client_kind, _tgt_kind(tgt), d)
+        cap = _effective_max_output_cap(tgt)
+        default_mt = cap if cap is not None else translate.DEFAULT_ANTHROPIC_MAX_TOKENS
+        out = translate.request_to(client_kind, _tgt_kind(tgt), d, default_max_tokens=default_mt)
     except Exception as exc:
         # FAIL CLOSED.  A body in dialect A sent verbatim to dialect B is not a
         # useful fallback: it can silently reinterpret tool/result ownership or
@@ -1755,9 +1790,196 @@ def _inject_anthropic_cache(body_bytes):
     return json.dumps(marked, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-async def _prepare_request(body_bytes, client_kind, tgt, log=None):
+def _apply_max_tokens_policy(body_bytes, tgt, up_kind):
+    """Enforce per-endpoint / learned max_output_tokens caps and Anthropic fallback.
+
+    - OpenAI-compatible upstreams omit token limits when the client omitted them
+      so the model uses its native maximum; explicit limits are clamped only when
+      a lower endpoint or learned cap applies.
+    - Anthropic upstreams require ``max_tokens``: fill missing values with the
+      effective cap (or 16384), and clamp explicit values only if above cap.
+    """
+    try:
+        d = json.loads(body_bytes)
+    except Exception:
+        return body_bytes
+    if not isinstance(d, dict):
+        return body_bytes
+
+    cap = _effective_max_output_cap(tgt)
+    changed = False
+    if up_kind == "anthropic":
+        cur = _positive_int(d.get("max_tokens"))
+        if cur is None:
+            d["max_tokens"] = cap if cap is not None else translate.DEFAULT_ANTHROPIC_MAX_TOKENS
+            changed = True
+        elif cap is not None and cur > cap:
+            d["max_tokens"] = cap
+            changed = True
+    elif up_kind in ("openai", "responses"):
+        keys = ("max_tokens", "max_completion_tokens") if up_kind == "openai" else ("max_output_tokens", "max_tokens")
+        if cap is not None:
+            for key in keys:
+                cur = _positive_int(d.get(key))
+                if cur is not None and cur > cap:
+                    d[key] = cap
+                    changed = True
+    elif up_kind == "gemini":
+        gen = d.get("generationConfig")
+        if cap is not None and isinstance(gen, dict):
+            for key in ("maxOutputTokens", "max_output_tokens"):
+                cur = _positive_int(gen.get(key))
+                if cur is not None and cur > cap:
+                    gen[key] = cap
+                    changed = True
+    if not changed:
+        return body_bytes
+    return json.dumps(d, ensure_ascii=False).encode("utf-8")
+
+
+_CTX_SUM_ANTHROPIC_RE = re.compile(
+    r"input\s+length\s+and\s+[`'\"]?max_tokens[`'\"]?\s+exceed[^:]*:\s*(\d+)\s*\+\s*(\d+)\s*>\s*(\d+)",
+    re.I,
+)
+_CTX_SUM_OAI_RE = re.compile(
+    r"maximum\s+context\s+length\s+is\s+(\d+)\s+tokens.*?\(\s*(\d+)\s+(?:in\s+the\s+messages|for\s+input)[^)]*?(\d+)\s+(?:in\s+the\s+completion|for\s+output)",
+    re.I | re.S,
+)
+_OUT_CAP_GT_RE = re.compile(
+    r"(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens)\s*[:=]?\s*\d+\s*>\s*(\d+)",
+    re.I,
+)
+_OUT_CAP_LIMIT_RE = re.compile(
+    r"(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|output\s+tokens)"
+    r"[^.\n;]{0,80}?"
+    r"(?:must\s+be\s*<=|less\s+than\s+or\s+equal\s+to|cannot\s+exceed|"
+    r"exceeds(?:\s+the)?(?:\s+maximum)?(?:\s+allowed)?(?:\s+limit)?(?:\s+of)?|"
+    r"maximum(?:\s+allowed)?(?:\s+is|\s+of|:)?|max(?:\s+is|\s+of|:)?|at\s+most|<=)\s*(\d+)",
+    re.I,
+)
+_OUT_CAP_RANGE_RE = re.compile(
+    r"range\s+of\s+(?:max_tokens|max_completion_tokens|max_output_tokens)\s+should\s+be\s*\[?\s*\d+\s*,\s*(\d+)\s*\]?",
+    re.I,
+)
+_OUT_CAP_WORDING_RE = re.compile(
+    r"(?:(\d+)\s*,\s*which\s+is\s+the\s+maximum\s+allowed\s+(?:number\s+of\s+)?output\s+tokens"
+    r"|(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output|completion)\s+tokens(?:\s+is|\s+of|:)?\s*(\d+))",
+    re.I,
+)
+_MAX_TOKENS_KEY_RE = re.compile(
+    r"(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens|output\s+tokens)",
+    re.I,
+)
+_MAX_TOKENS_OVERFLOW_HINT_RE = re.compile(
+    r"(?:exceed|too\s+large|too\s+high|greater\s+than|less\s+than|maximum|max\b|limit|range|allowed|must\s+be|<=|>)",
+    re.I,
+)
+
+
+def _resolve_400_max_tokens_limit(err_text, current_mt):
+    """Return (new_max_tokens, should_cache_endpoint_cap) for a 400 overflow, else (None, False)."""
+    text = err_text or ""
+
+    m = _CTX_SUM_ANTHROPIC_RE.search(text)
+    if m:
+        inp, _req_out, ctx = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        avail = ctx - inp
+        if avail < 1:
+            return None, False
+        target = min(avail, current_mt - 1) if current_mt > 1 else avail
+        return (target if target >= 1 else None), False
+
+    m = _CTX_SUM_OAI_RE.search(text)
+    if m:
+        ctx, inp, _req_out = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        avail = ctx - inp
+        if avail < 1:
+            return None, False
+        target = min(avail, current_mt - 1) if current_mt > 1 else avail
+        return (target if target >= 1 else None), False
+
+    for pattern in (_OUT_CAP_GT_RE, _OUT_CAP_RANGE_RE, _OUT_CAP_LIMIT_RE, _OUT_CAP_WORDING_RE):
+        m = pattern.search(text)
+        if m:
+            raw_num = next((g for g in m.groups() if g), None)
+            if raw_num:
+                cap = int(raw_num)
+                if cap >= 1 and (current_mt <= 0 or cap < current_mt):
+                    return cap, True
+
+    m_ctx = re.search(r"maximum\s+context\s+length\s+(?:is|of)\s+(\d+)\s+tokens", text, re.I)
+    if m_ctx and current_mt > 1:
+        ctx = int(m_ctx.group(1))
+        if current_mt > ctx >= 2:
+            return max(1, min(current_mt // 2, ctx - 1)), False
+
+    if current_mt > 1 and _MAX_TOKENS_KEY_RE.search(text) and _MAX_TOKENS_OVERFLOW_HINT_RE.search(text):
+        return max(1, current_mt // 2), True
+
+    return None, False
+
+
+def _outbound_max_tokens(d, up_dialect):
+    if up_dialect == "anthropic":
+        return _positive_int(d.get("max_tokens")) or 0
+    if up_dialect == "openai":
+        return _positive_int(d.get("max_completion_tokens")) or _positive_int(d.get("max_tokens")) or 0
+    if up_dialect == "responses":
+        return _positive_int(d.get("max_output_tokens")) or _positive_int(d.get("max_tokens")) or 0
+    if up_dialect == "gemini":
+        gen = d.get("generationConfig")
+        if isinstance(gen, dict):
+            return _positive_int(gen.get("maxOutputTokens")) or _positive_int(gen.get("max_output_tokens")) or 0
+    return 0
+
+
+def _set_outbound_max_tokens(d, up_dialect, new_mt):
+    if up_dialect == "anthropic":
+        d["max_tokens"] = new_mt
+    elif up_dialect == "openai":
+        if "max_completion_tokens" in d:
+            d["max_completion_tokens"] = new_mt
+        if "max_tokens" in d or "max_completion_tokens" not in d:
+            d["max_tokens"] = new_mt
+    elif up_dialect == "responses":
+        d["max_output_tokens"] = new_mt
+        if "max_tokens" in d:
+            d["max_tokens"] = new_mt
+    elif up_dialect == "gemini":
+        d.setdefault("generationConfig", {})["maxOutputTokens"] = new_mt
+
+
+def _maybe_clamp_max_tokens_on_400(up_body_bytes, up_dialect, status, err_text, tgt):
+    """If status is 400 due to max_tokens/context overflow, clamp and return
+    (new_up_body_bytes, old_mt, new_mt); otherwise return None.
+    """
+    if status != 400:
+        return None
+    try:
+        d = json.loads(up_body_bytes)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    old_mt = _outbound_max_tokens(d, up_dialect)
+    new_mt, cache_cap = _resolve_400_max_tokens_limit(err_text, old_mt)
+    if new_mt is None or new_mt < 1:
+        return None
+    if old_mt > 0 and new_mt >= old_mt:
+        return None
+    _set_outbound_max_tokens(d, up_dialect, new_mt)
+    eid = (tgt or {}).get("id")
+    if cache_cap and eid:
+        prev = _positive_int(_EP_MAX_OUTPUT_CAP.get(eid))
+        _EP_MAX_OUTPUT_CAP[eid] = min(prev, new_mt) if prev is not None else new_mt
+    return json.dumps(d, ensure_ascii=False).encode("utf-8"), old_mt, new_mt
+
+
+async def _prepare_request(body_bytes, client_kind, tgt, log=None, *, apply_max_tokens=True):
     """Normalize the upstream dialect, then transliterate its outgoing JSON."""
     body_bytes, format_changed = _xlate_request(body_bytes, client_kind, tgt)
+    if apply_max_tokens:
+        body_bytes = _apply_max_tokens_policy(body_bytes, tgt, _tgt_kind(tgt))
     # Per-endpoint switch, default ON. Deliberately limited to TRANSLATED bodies:
     # a client that already speaks Anthropic (Claude Code) manages its own
     # breakpoints, and rewriting its bytes would silently change a request the
@@ -2527,7 +2749,7 @@ async def _count_tokens(body, settings, request, record_attempt=None):
         wire = dict(payload, model=target["model_override"]) if target.get("model_override") else payload
         raw = json.dumps(wire, ensure_ascii=False).encode()
         try:
-            raw, _, _ = await _prepare_request(raw, "anthropic", target)
+            raw, _, _ = await _prepare_request(raw, "anthropic", target, apply_max_tokens=False)
         except (language_translate.LanguageTranslationError, ValueError) as exc:
             return _err(str(exc), 400, "invalid_request_error")
         route = "v1/messages/count_tokens"
@@ -3045,9 +3267,11 @@ async def forward(request, path):
                             detail = key_error
                             continue
                         theaders = _target_headers(request, tgt, active_key)
+                        max_tokens_retried = False
                         key_attempts = 0
                         while key_attempts < max_retries:
                             key_attempts += 1
+                            prev_attempted = set(attempted_pids)
                             concurrency = int(db.get_setting("hedging_concurrency", "3"))
                             candidates = await _route_candidates(
                                 tgt, attempted_pids, concurrency, attempt_idx=attempts,
@@ -3376,6 +3600,18 @@ async def forward(request, path):
                                     refusal = ""
                                 else:
                                     refusal = _key_error_object(tgt, err) if isinstance(err, dict) else ""
+                                if not max_tokens_retried and (clamped := _maybe_clamp_max_tokens_on_400(up_body, _up_kind, 400, _txt, tgt)):
+                                    up_body, _old_mt, _new_mt = clamped
+                                    max_tokens_retried = True
+                                    _log(method=request.method, path=path, status=400, proxy=used_url,
+                                         attempts=attempts, stream=1, redactions=redactions,
+                                         ms=int((time.time() - t0) * 1000),
+                                         note=f"400 max_tokens overflow ({_old_mt or 'auto'} -> {_new_mt}), retrying once on {tgt['name']}",
+                                         ip=client_ip, model=current_model_log, endpoint=tgt["name"])
+                                    attempted_pids = prev_attempted
+                                    key_attempts = max(0, key_attempts - 1)
+                                    consecutive_5xx = 0
+                                    continue
                                 _fatal = _request_fatal(400, _txt, tgt)
                                 if refusal:
                                     active_key, detail = _select_key(
@@ -3412,6 +3648,18 @@ async def forward(request, path):
                                 err_full = json.dumps(err, ensure_ascii=False)
                                 classified = verdict[0] if verdict else None
                                 refusal = classified or f"{status} {err_full}"
+                                if not max_tokens_retried and status == 400 and (clamped := _maybe_clamp_max_tokens_on_400(up_body, _up_kind, status, err_full, tgt)):
+                                    up_body, _old_mt, _new_mt = clamped
+                                    max_tokens_retried = True
+                                    _log(method=request.method, path=path, status=status, proxy=used_url,
+                                         attempts=attempts, stream=1, redactions=redactions,
+                                         ms=int((time.time() - t0) * 1000),
+                                         note=f"400 max_tokens overflow ({_old_mt or 'auto'} -> {_new_mt}), retrying once on {tgt['name']}",
+                                         ip=client_ip, model=current_model_log, endpoint=tgt["name"])
+                                    attempted_pids = prev_attempted
+                                    key_attempts = max(0, key_attempts - 1)
+                                    consecutive_5xx = 0
+                                    continue
                                 # SIZE REFUSAL: this provider's verdict on these bytes is
                                 # final, so stop spending its proxies/keys. A different
                                 # provider may still accept the same payload (tokenizers
@@ -3695,9 +3943,11 @@ async def forward(request, path):
                     detail = key_error
                     continue
                 theaders = _target_headers(request, tgt, active_key)
+                max_tokens_retried = False
                 key_attempts = 0
                 while key_attempts < max_retries:
                     key_attempts += 1
+                    prev_attempted = set(attempted_pids)
                     concurrency = int(db.get_setting("hedging_concurrency", "3"))
                     candidates = await _route_candidates(
                         tgt, attempted_pids, concurrency, attempt_idx=attempts,
@@ -3787,6 +4037,18 @@ async def forward(request, path):
                             _record_response(tgt, attempts, r.status_code, body_peek)
                             await r.aclose(); await client.aclose()
                             _mark_used_good(candidates, used_url, int((time.time() - t0) * 1000))
+                            if not max_tokens_retried and r.status_code == 400 and (clamped := _maybe_clamp_max_tokens_on_400(up_body, _up_kind, r.status_code, refusal_body, tgt)):
+                                up_body, _old_mt, _new_mt = clamped
+                                max_tokens_retried = True
+                                _log(method=request.method, path=path, status=r.status_code, proxy=used_url,
+                                     attempts=attempts, stream=1, redactions=redactions,
+                                     ms=int((time.time() - t0) * 1000),
+                                     note=f"400 max_tokens overflow ({_old_mt or 'auto'} -> {_new_mt}), retrying once on {tgt['name']}",
+                                     ip=client_ip, model=current_model_log, endpoint=tgt["name"])
+                                attempted_pids = prev_attempted
+                                key_attempts = max(0, key_attempts - 1)
+                                consecutive_5xx = 0
+                                continue
                             # STOP-ON-FATAL (raw relay path): a size refusal is this
                             # provider's final verdict on these bytes  -  no other proxy
                             # or key of the same provider can change it. Break to the
@@ -4059,9 +4321,11 @@ async def forward(request, path):
                 detail = key_error
                 continue
             theaders = _target_headers(request, tgt, active_key)
+            max_tokens_retried = False
             key_attempts = 0
             while key_attempts < max_retries:
                 key_attempts += 1
+                prev_attempted = set(attempted_pids)
                 concurrency = int(db.get_setting("hedging_concurrency", "3"))
                 candidates = await _route_candidates(
                     tgt, attempted_pids, concurrency, attempt_idx=attempts,
@@ -4124,6 +4388,18 @@ async def forward(request, path):
                     # error is per-key, so rotating is the whole point of extra_keys.
                     err_full = payload.decode('utf-8', 'replace') if isinstance(payload, bytes) else str(payload)
                     err_text = _clip(sanitize_log_text(err_full, _log_secrets))
+                    if not max_tokens_retried and status == 400 and (clamped := _maybe_clamp_max_tokens_on_400(up_body, tgt_kind, status, err_full, tgt)):
+                        up_body, _old_mt, _new_mt = clamped
+                        max_tokens_retried = True
+                        _log(method=request.method, path=path, status=status, proxy=used_url,
+                             attempts=attempts, stream=0, redactions=redactions,
+                             ms=int((time.time() - t0) * 1000),
+                             note=f"400 max_tokens overflow ({_old_mt or 'auto'} -> {_new_mt}), retrying once on {tgt['name']}",
+                             ip=client_ip, model=current_model_log, endpoint=tgt["name"])
+                        attempted_pids = prev_attempted
+                        key_attempts = max(0, key_attempts - 1)
+                        consecutive_5xx = 0
+                        continue
                     # STOP-ON-FATAL (non-stream path): a size refusal is this provider's
                     # final verdict on these bytes, so stop burning its keys and proxies.
                     # Failover to the NEXT provider still happens (see _request_fatal  -

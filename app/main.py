@@ -163,6 +163,10 @@ def _sanitize_endpoint(ep):
             1 if forwarder._forward_sampling(ep, ep.get("model_override") or "") else 0)
     except Exception:
         ep["forward_sampling_effective"] = 1
+    try:
+        ep["max_output_tokens"] = db._normalize_max_output_tokens(ep.get("max_output_tokens"))
+    except ValueError:
+        ep["max_output_tokens"] = None
     if "extra_keys" in ep:
         raw = ep.get("extra_keys") or "[]"
         try:
@@ -548,6 +552,11 @@ def _validated_endpoint_fields(payload):
             fields["forward_sampling"] = int(value)
         else:
             raise HTTPException(400, "forward_sampling must be 0, 1 or null")
+    if "max_output_tokens" in payload:
+        try:
+            fields["max_output_tokens"] = db._normalize_max_output_tokens(payload["max_output_tokens"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
     if "webshare_api_key" in payload:
         value = payload["webshare_api_key"] or ""
         if not isinstance(value, str) or not value.isascii():
@@ -663,6 +672,10 @@ async def endpoint_update(payload: dict, x_admin_token: str = Header(default="")
         db.update_endpoint(eid, key_revision=revision, **payload)
     except db.EndpointKeysChanged as exc:
         raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if any(k in payload for k in ("max_output_tokens", "model_override", "url", "api_mode")):
+        forwarder.clear_endpoint_max_output_cap(eid)
     row = db.get_endpoint(eid)
     if not row:
         raise HTTPException(404, "Endpoint not found")

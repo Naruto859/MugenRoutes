@@ -834,6 +834,10 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <label class="fl" style="margin-top:11px">Model ID override <span class="opt">optional</span></label>
 <input class="wide" id="epModel" type="text" placeholder="claude-opus-5">
 <div class="fhint">Send this model id upstream instead of whatever the client asked for.</div>
+
+<label class="fl" style="margin-top:11px">Max Output Tokens <span class="opt">optional</span></label>
+<input class="wide" id="epMaxOutputTokens" type="number" min="1" step="1" placeholder="Auto">
+<div class="fhint">Leave blank for Auto. Caps higher client token limits and serves as the fallback on Anthropic endpoints (otherwise 16384).</div>
 </div>
 <div class="modalft"><button class="btn" id="addEndpoint">Add endpoint</button></div>
 </div>
@@ -1809,6 +1813,7 @@ function openEndpointSettings(e){
 <div class="fsect">
   <div class="fsect-hd">Request shape</div>
   <div class="field"><div class="meta"><div class="lbl" id="esForwardSamplingLabel">Send temperature &amp; top_p</div><div class="desc">OFF strips <code>temperature</code> and <code>top_p</code> for every model on this endpoint - what gpt-6.x-astra, gpt-6.x-sol and the o-series need. ON forwards them untouched, whatever the model is called.${forwardSamplingDefault ? ' <b>Currently following the model default.</b>' : ''}</div></div><div class="ctrl"><button type="button" class="tg ${forwardSamplingOn?'on':''}" id="esForwardSampling" role="switch" aria-labelledby="esForwardSamplingLabel" aria-checked="${forwardSamplingOn}" style="padding:0"></button></div></div>
+  <div class="field"><div class="meta"><div class="lbl" id="esMaxOutputTokensLabel">Max Output Tokens</div><div class="desc">Optional per-endpoint cap (blank = <code>Auto</code>). Clamps higher client token limits; on Anthropic upstreams when the client omits it, uses this value instead of <code>16384</code>.</div></div><div class="ctrl"><input id="esMaxOutputTokens" type="number" min="1" step="1" placeholder="Auto" value="${e.max_output_tokens ? esc(String(e.max_output_tokens)) : ''}" aria-labelledby="esMaxOutputTokensLabel"></div></div>
 </div>
 
 <div class="fsect">
@@ -2723,6 +2728,12 @@ function openEndpointSettings(e){
       return;
     }
     const btn=$('#esSave');
+    const rawEsMaxTok = ($('#esMaxOutputTokens') ? $('#esMaxOutputTokens').value.trim() : '');
+    if (rawEsMaxTok !== '' && (!/^\d+$/.test(rawEsMaxTok) || Number(rawEsMaxTok) < 1)) {
+      toast('Max Output Tokens must be a positive integer or blank for Auto', 'bad');
+      return;
+    }
+    const finalMaxOutputTokens = rawEsMaxTok === '' ? null : Number(rawEsMaxTok);
     $$('#customProxyList .pxInput').forEach(el => { currentCustomProxies[+el.dataset.idx].val = el.value.trim(); });
     // Read the key inputs straight from the DOM: a value typed and saved without
     // blurring the field never fired `change`, so relying on that alone would drop it.
@@ -2770,6 +2781,7 @@ function openEndpointSettings(e){
       strip_cross_resource_responses_ids: $('#esStripResponsesIds').classList.contains('on') ? 1 : 0,
       serial_queue_enabled: ($('#esSerialQueue') && $('#esSerialQueue').classList.contains('on')) ? 1 : 0,
       forward_sampling: ($('#esForwardSampling') && $('#esForwardSampling').classList.contains('on')) ? 1 : 0,
+      max_output_tokens: finalMaxOutputTokens,
       extra_keys: JSON.stringify(finalExtraKeys.map(k => k.val)),
       extra_key_indices: finalExtraKeys.map(k => k.savedIndex ?? null),
       key_failover_keywords: ($('#esKeyKw') ? $('#esKeyKw').value.trim() : ''),
@@ -2982,7 +2994,7 @@ function toggleReveal(inputId,btnId){
 
 // ---- Add endpoint (modal) ----
 if($('#openAddEp'))$('#openAddEp').onclick=()=>{
-  ['epUrl','epKey','epModel','epName'].forEach(id=>{const el=$('#'+id);if(el)el.value='';});
+  ['epUrl','epKey','epModel','epName','epMaxOutputTokens'].forEach(id=>{const el=$('#'+id);if(el)el.value='';});
   openModal('epAddModal');
   setTimeout(()=>$('#epUrl').focus(),80);
 };
@@ -2995,11 +3007,17 @@ $('#addEndpoint').onclick=async()=>{
   const u=$('#epUrl').value.trim();
   if(!u){toast('Base URL is required','bad');return;}
   if(!/^https?:\/\//i.test(u)){toast('Base URL must start with http:// or https://','bad');return;}
+  const rawEpMaxTok=($('#epMaxOutputTokens')?.value||'').trim();
+  if(rawEpMaxTok!==''&&(!/^\d+$/.test(rawEpMaxTok)||Number(rawEpMaxTok)<1)){
+    toast('Max Output Tokens must be a positive integer or blank for Auto','bad');
+    return;
+  }
   const btn=$('#addEndpoint');btn.disabled=true;btn.textContent='Adding\u2026';
   try{
     const res=await api('/admin/endpoint/add',{url:u,api_mode:$('#epMode').dataset.val,
       api_key:$('#epKey').value.trim(),model_override:$('#epModel').value.trim(),
-      name:$('#epName').value.trim()});
+      name:$('#epName').value.trim(),
+      max_output_tokens:rawEpMaxTok===''?null:Number(rawEpMaxTok)});
     toast('Endpoint added','ok');
     closeModal('epAddModal');
     // A new endpoint gets priority MAX+1, so it lands at the BOTTOM of the list.
