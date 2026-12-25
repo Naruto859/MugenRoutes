@@ -22,6 +22,10 @@ from datetime import datetime, timedelta, timezone
 import random
 import socket
 import asyncio
+import platform
+import shutil
+import subprocess
+from functools import lru_cache
 from urllib.parse import urlsplit
 from contextlib import suppress
 import httpx
@@ -1017,7 +1021,43 @@ HOP_BY_HOP = {
 }
 
 
-def _build_upstream_headers(request, upstream_key, kind):
+@lru_cache(maxsize=2)
+def _cli_user_agent(cli):
+    """Return a versioned local CLI user agent, cached for this process."""
+    fallback = {
+        "codex": "codex_cli_rs/0.180.0 (Ubuntu 26.04; x86_64)",
+        "claude": "claude-cli/2.1.177 (external, cli)",
+    }[cli]
+    binary = shutil.which(cli)
+    if not binary:
+        return fallback
+    try:
+        result = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                timeout=2, check=False)
+        external = re.sub(r"[^\x00-\x7F]+", " ", result.stdout + " " + result.stderr)
+    except Exception:
+        return fallback
+    match = re.search(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?)\b", external)
+    if result.returncode == 0:
+        if match:
+            version = match.group(1)
+            if cli == "codex":
+                try:
+                    os_release = platform.freedesktop_os_release()
+                    distro_id = os_release.get("ID", "").strip().capitalize()
+                    distro_version = os_release.get("VERSION_ID", "").strip()
+                    os_name = " ".join(part for part in (distro_id, distro_version) if part)
+                except Exception:
+                    os_name = ""
+                os_name = os_name or platform.system() or "Linux"
+                arch = platform.machine() or "x86_64"
+                return f"codex_cli_rs/{version} ({os_name}; {arch})"
+            return f"claude-cli/{version} (external, cli)"
+    return fallback
+
+
+def _build_upstream_headers(request, upstream_key, kind, target=None):
+    target = target or {}
     headers = {}
     for k, v in request.headers.items():
         if k.lower() in HOP_BY_HOP:
@@ -1030,39 +1070,40 @@ def _build_upstream_headers(request, upstream_key, kind):
                    and not k.lower().startswith("anthropic-")
                    and not k.lower().startswith("x-stainless-")}
         headers["x-goog-api-key"] = upstream_key
-        headers["user-agent"] = "claude-cli/2.1.177 (external, cli)"
     elif kind == "openai":
         # Both OpenAI APIs use Bearer authentication and no Anthropic headers.
         headers = {k: v for k, v in headers.items()
                    if k != "x-api-key" and not k.startswith("anthropic-")}
         headers["authorization"] = f"Bearer {upstream_key}"
-        headers["user-agent"] = "claude-cli/2.1.177 (external, cli)"
     else:
         # Anthropic /v1/messages expects x-api-key
         headers.pop("authorization", None)
         headers["x-api-key"] = upstream_key
         headers.setdefault("anthropic-version", "2023-06-01")
-        if db.get_setting("claude_mimicry", "1") == "1":
-            # 100% exact Claude Code mimicry: spoof a nodejs environment and the claude-cli UA.
-            # Strip all client x-stainless headers to hide Hermes/Python fingerprint.
-            for k in list(headers.keys()):
-                if k.lower().startswith("x-stainless-"):
-                    headers.pop(k)
-            headers["user-agent"] = "claude-cli/2.1.177 (external, cli)"
-            headers["x-stainless-lang"] = "node"
-            headers["x-stainless-package-version"] = "0.33.1"
-            headers["x-stainless-os"] = "linux"
-            headers["x-stainless-arch"] = "x64"
-            headers["x-stainless-runtime"] = "node"
-            headers["x-stainless-runtime-version"] = "v22.13.0"
-            headers.setdefault("anthropic-beta",
-                               "claude-code-20250219,"
-                               "fine-grained-tool-streaming-2025-05-14,"
-                               "prompt-caching-2025-07-21,"
-                               "context-1m-2025-08-07")
-        else:
-            # Just the basic UA (required by agentrouter) without wiping client's own SDK headers
-            headers["user-agent"] = "claude-cli/2.1.177 (external, cli)"
+    claude_on = str(target.get("claude_mimicry", "0")) == "1"
+    codex_on = str(target.get("codex_mimicry", "0")) == "1"
+    override = target.get("user_agent_override") or ""
+    if "\r" in override or "\n" in override:
+        raise ValueError("User-Agent override cannot contain line breaks")
+    if claude_on or codex_on:
+        cli = "codex" if codex_on else "claude"
+        headers["user-agent"] = override if override else _cli_user_agent(cli)
+    if claude_on and not codex_on:
+        # Replace client SDK fingerprints only when this endpoint opted in.
+        for k in list(headers.keys()):
+            if k.lower().startswith("x-stainless-"):
+                headers.pop(k)
+        headers["x-stainless-lang"] = "node"
+        headers["x-stainless-package-version"] = "0.33.1"
+        headers["x-stainless-os"] = "linux"
+        headers["x-stainless-arch"] = "x64"
+        headers["x-stainless-runtime"] = "node"
+        headers["x-stainless-runtime-version"] = "v22.13.0"
+        headers.setdefault("anthropic-beta",
+                           "claude-code-20250219,"
+                           "fine-grained-tool-streaming-2025-05-14,"
+                           "prompt-caching-2025-07-21,"
+                           "context-1m-2025-08-07")
     headers["accept-encoding"] = "identity"
     return headers
 
@@ -1198,6 +1239,9 @@ def _targets(s):
             "mode": mode,
             "agentrouter": False,
             "id": e.get("id"),
+            "claude_mimicry": e.get("claude_mimicry", 0),
+            "codex_mimicry": e.get("codex_mimicry", 0),
+            "user_agent_override": e.get("user_agent_override", ""),
             "model_override": model_ov,
             "failover_trigger_keywords": e.get("failover_trigger_keywords", ""),
             "endpoint_failover_keywords": e.get("endpoint_failover_keywords", ""),
@@ -1479,9 +1523,9 @@ def _target_headers(request, target, key=None):
     dialect = translate.dialect_of_mode(target["mode"])
     if dialect == "gemini":
         key_value = target["key"] if key is None else key
-        return _build_upstream_headers(request, key_value, "gemini")
+        return _build_upstream_headers(request, key_value, "gemini", target)
     kind = "anthropic" if dialect == "anthropic" else "openai"
-    return _build_upstream_headers(request, target["key"] if key is None else key, kind)
+    return _build_upstream_headers(request, target["key"] if key is None else key, kind, target)
 
 
 
@@ -2636,7 +2680,12 @@ async def test_endpoint(url, api_mode, api_key, model, message, history=None, ma
         attempt += 1
         direct = p["id"] == "__direct__"
         last_proxy = "direct (no proxy)" if direct else p["url"]
-        headers = _target_headers(req, {"mode": api_mode, "key": api_key})
+        headers = _target_headers(req, {
+            "mode": api_mode, "key": api_key,
+            "claude_mimicry": (endpoint or {}).get("claude_mimicry", 0),
+            "codex_mimicry": (endpoint or {}).get("codex_mimicry", 0),
+            "user_agent_override": (endpoint or {}).get("user_agent_override", ""),
+        })
         if body.get("stream"):
             headers["accept"] = "text/event-stream"
         try:

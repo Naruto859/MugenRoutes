@@ -97,7 +97,6 @@ DEFAULT_SETTINGS = {
     "proxy_scanner_interval": "5",
     "proxy_scanner_batch": "150",
     "global_model_override": "",                  # Override model id globally
-    "claude_mimicry": "1",                        # 1 = Full A-to-Z node/claude-cli mimicry
     # --- retry backoff (Claude Code SDK formula: min(initial*2^n, max) + jitter) ---
     "retry_initial_delay": "0.5",                 # seconds before first retry. Only applies to upstream
     "retry_max_delay": "4.0",                     # pressure (5xx/429); proxy-local failures rotate to a
@@ -221,6 +220,9 @@ CREATE TABLE endpoints_new (
     key_failover_keywords TEXT DEFAULT '',
     extra_keys TEXT DEFAULT '[]',
     key_revision INTEGER NOT NULL DEFAULT 0,
+    claude_mimicry INTEGER NOT NULL DEFAULT 0,
+    codex_mimicry INTEGER NOT NULL DEFAULT 0,
+    user_agent_override TEXT DEFAULT '',
     fx_flags TEXT DEFAULT '',
     fx_upstream_streaming INTEGER DEFAULT 1,
     forward_sampling INTEGER,
@@ -515,6 +517,11 @@ def _init(c):
                   "OR lower(COALESCE(model_override,'')) LIKE '%-sol%'")
     if "max_output_tokens" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN max_output_tokens INTEGER")
+    for field in ("claude_mimicry", "codex_mimicry"):
+        if field not in ecols:
+            c.execute(f"ALTER TABLE endpoints ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
+    if "user_agent_override" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN user_agent_override TEXT DEFAULT ''")
 
     _drop_endpoint_url_unique(c)
 
@@ -539,6 +546,11 @@ def _init(c):
         c.execute("ALTER TABLE endpoints ADD COLUMN max_output_tokens INTEGER")
     if "serial_queue_enabled" not in ecols:
         c.execute("ALTER TABLE endpoints ADD COLUMN serial_queue_enabled INTEGER NOT NULL DEFAULT 0")
+    for field in ("claude_mimicry", "codex_mimicry"):
+        if field not in ecols:
+            c.execute(f"ALTER TABLE endpoints ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
+    if "user_agent_override" not in ecols:
+        c.execute("ALTER TABLE endpoints ADD COLUMN user_agent_override TEXT DEFAULT ''")
     c.executescript("""
         CREATE TABLE IF NOT EXISTS endpoint_key_state (
             endpoint_id INTEGER PRIMARY KEY REFERENCES endpoints(id) ON DELETE CASCADE,
@@ -700,7 +712,7 @@ def update_settings(fields):
         default = DEFAULT_SETTINGS[key]
         if default in ("0", "1") and (key.startswith("fx_") or key in {
             "require_client_key", "dedicated_strict", "auto_rotation", "hot_pool_enabled",
-            "hot_pool_api_test", "proxy_scanner_enabled", "claude_mimicry", "github_fetcher_enabled",
+            "hot_pool_api_test", "proxy_scanner_enabled", "github_fetcher_enabled",
         }):
             if value not in ("0", "1"):
                 raise ValueError("Toggle must be 0 or 1")
@@ -1522,14 +1534,21 @@ def update_endpoint(eid, *, key_revision=None, **fields):
     allowed_ENDPOINT_COLS = {"url", "api_mode", "api_key", "enabled", "priority", "status", "note", "is_primary", "name", "model_override", "failover_trigger_keywords", "endpoint_failover_keywords", "scrape_do_token", "custom_proxies", "proxy_priority", "proxy_fallback", "extra_keys", "key_failover_keywords", "fx_flags", "fx_upstream_streaming", "translation_config"}
     allowed_ENDPOINT_COLS.update({"use_webshare_proxy", "webshare_auto_switch_on_key_change", "webshare_api_key",
                                   "strip_cross_resource_responses_ids", "daily_key_reset_ist",
-                                  "forward_sampling", "max_output_tokens", "serial_queue_enabled"})
+                                  "forward_sampling", "max_output_tokens", "serial_queue_enabled",
+                                  "claude_mimicry", "codex_mimicry", "user_agent_override"})
     fields = {k: v for k, v in fields.items() if k in allowed_ENDPOINT_COLS}
     for field in ("use_webshare_proxy", "webshare_auto_switch_on_key_change",
-                  "strip_cross_resource_responses_ids", "serial_queue_enabled"):
+                  "strip_cross_resource_responses_ids", "serial_queue_enabled",
+                  "claude_mimicry", "codex_mimicry"):
         if field in fields:
             if fields[field] not in (True, False, 0, 1, "0", "1"):
                 raise ValueError(f"{field} must be boolean or 0/1")
             fields[field] = int(fields[field])
+    if "user_agent_override" in fields:
+        value = fields["user_agent_override"]
+        if (not isinstance(value, str) or not value.isascii()
+                or "\r" in value or "\n" in value):
+            raise ValueError("User-Agent override must be an ASCII string")
     if "forward_sampling" in fields:
         value = fields["forward_sampling"]
         if value is None or value == "":

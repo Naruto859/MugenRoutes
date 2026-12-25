@@ -791,7 +791,6 @@ footer{text-align:center;font-size:11.5px;color:var(--ink-faint);margin-top:24px
 <div class="card">
 <h2><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.6 10.6l6.8-3.2M8.6 13.4l6.8 3.2"/></svg></span>Upstream endpoints</h2>
 <p class="sub">Where the gateway forwards. Set one as primary; if it fails all retries the next is tried, then it loops back to primary.</p>
-<div class="field"><div class="meta"><div class="lbl">Claude Code Mimicry</div><div class="desc">A-to-Z exact mimicry (NodeJS + Claude-CLI). Overwrites client fingerprint headers. Keep ON if upstream strictly checks for real Claude Code.</div></div><div class="ctrl"><div class="tg" id="tgMimicry"></div></div></div>
 <div class="field"><div class="meta"><div class="lbl">Format Translation</div><div class="desc">One fleet-wide switch for all endpoints. ON = translate request, response, tools, images and streaming among all three wire formats: Anthropic <code>/v1/messages</code>, OpenAI Chat <code>/v1/chat/completions</code>, and OpenAI Responses <code>/v1/responses</code> (Codex). Native-format endpoints stay first; translation is fallback. OFF = reject instantly when no endpoint natively matches. This is protocol translation only &#x2014; not English/Hindi translation.</div></div><div class="ctrl"><div class="tg" id="tgFmtXlate"></div></div></div>
 <div class="listbar">
   <span class="lbcount" id="epCount"></span>
@@ -1286,7 +1285,6 @@ bindToggle('tgRotation','auto_rotation','Auto rotation',on=>{
   if($('#rotSettingsWrap'))$('#rotSettingsWrap').style.display=on?'none':'block';
   render();
 });
-bindToggle('tgMimicry','claude_mimicry','Mimicry');
 bindToggle('tgFmtXlate','fx_translate_format','Format Translation');
 bindToggle('tgHotPool','hot_pool_enabled','Hot Pool',on=>{
   if($('#hpSettingsWrap'))$('#hpSettingsWrap').style.display=on?'block':'none';
@@ -1387,7 +1385,6 @@ function render(){
   // toggles
     $('#tgRotation').classList.toggle('on',s.auto_rotation==='1');
   if($('#rotSettingsWrap')) $('#rotSettingsWrap').style.display=s.auto_rotation==='1'?'none':'block';
-    $('#tgMimicry').classList.toggle('on',s.claude_mimicry==='1');
     $('#tgFmtXlate').classList.toggle('on',(s.fx_translate_format??'1')!=='0');
   $('#tgHotPool').classList.toggle('on',s.hot_pool_enabled==='1');
   if($('#hpSettingsWrap')) $('#hpSettingsWrap').style.display=s.hot_pool_enabled==='1'?'block':'none';
@@ -1808,6 +1805,15 @@ function openEndpointSettings(e){
     <div class="revealrow"><input id="esDailyKeyReset" type="time" value="${esc(e.daily_key_reset_ist||'00:00')}">
       <button class="chipbtn" type="button" id="esResetKeys">Reset all keys</button></div>
   </div>
+</div>
+
+<div class="fsect">
+  <div class="fsect-hd">CLI Mimicry</div>
+  <div class="field"><div class="meta"><div class="lbl" id="esClaudeMimicryLabel">Claude CLI Mimicry</div><div class="desc">Use the installed Claude CLI user agent and Node client fingerprint for this endpoint only.</div></div><div class="ctrl"><button type="button" class="tg ${Number(e.claude_mimicry)===1?'on':''}" id="esClaudeMimicry" role="switch" aria-labelledby="esClaudeMimicryLabel" aria-checked="${Number(e.claude_mimicry)===1}" style="padding:0"></button></div></div>
+  <div class="field"><div class="meta"><div class="lbl" id="esCodexMimicryLabel">Codex CLI Mimicry</div><div class="desc">Use the installed Codex CLI user agent for this endpoint only.</div></div><div class="ctrl"><button type="button" class="tg ${Number(e.codex_mimicry)===1?'on':''}" id="esCodexMimicry" role="switch" aria-labelledby="esCodexMimicryLabel" aria-checked="${Number(e.codex_mimicry)===1}" style="padding:0"></button></div></div>
+  <label class="fl" for="esUserAgentOverride">Custom User-Agent Override <span class="opt">optional</span></label>
+  <input class="wide" id="esUserAgentOverride" type="text" value="${esc(e.user_agent_override||'')}" placeholder="Auto-detected from the enabled CLI mimicry">
+  <div class="fhint">When either mimicry toggle is ON, a filled value is sent verbatim; blank uses the detected CLI version.</div>
 </div>
 
 <div class="fsect">
@@ -2442,6 +2448,15 @@ function openEndpointSettings(e){
     };
   });
 
+  [['esClaudeMimicry','claude_mimicry'],['esCodexMimicry','codex_mimicry']].forEach(([id,key])=>{
+    const el=$('#'+id);
+    el.onclick=()=>{
+      const on=!el.classList.contains('on');
+      el.classList.toggle('on',on);
+      el.setAttribute('aria-checked',String(on));
+    };
+  });
+
   // API dialect for this endpoint. Gemini is a distinct wire protocol (its model
   // lives in the URL path and auth is x-goog-api-key), so it must be selectable
   // per endpoint rather than inferred from the base URL.
@@ -2768,6 +2783,9 @@ function openEndpointSettings(e){
       url:$('#esUrl').value.trim(),
       api_key:submittedPrimary,
       api_mode:(($('#esMode') && $('#esMode').dataset.val) || e.api_mode || 'anthropic_messages'),
+      claude_mimicry: $('#esClaudeMimicry').classList.contains('on') ? 1 : 0,
+      codex_mimicry: $('#esCodexMimicry').classList.contains('on') ? 1 : 0,
+      user_agent_override: $('#esUserAgentOverride').value,
       model_override:$('#esMod').value.trim(),
       failover_trigger_keywords:$('#esKw').value.trim(),
       endpoint_failover_keywords:$('#esEpKw').value.trim(),

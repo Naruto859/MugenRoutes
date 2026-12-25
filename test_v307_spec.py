@@ -18,6 +18,7 @@ import pytest
 
 from app import translate
 from app import forwarder
+from app import main
 
 
 # --------------------------------------------------------------------------- #
@@ -213,6 +214,75 @@ def test_gemini_headers_use_goog_api_key_only():
     assert "authorization" not in lowered
     assert "x-api-key" not in lowered
     assert "anthropic-version" not in lowered
+
+
+def test_cli_mimicry_is_per_endpoint_and_codex_ua_override_is_verbatim():
+    request = _Req({"user-agent": "client-agent", "x-stainless-lang": "python"})
+    untouched = forwarder._build_upstream_headers(request, "key", "openai", {})
+    assert untouched["user-agent"] == "client-agent"
+    assert untouched["x-stainless-lang"] == "python"
+
+    codex = forwarder._build_upstream_headers(
+        request, "key", "openai", {"codex_mimicry": 1,
+                                    "user_agent_override": "  custom agent  "})
+    assert codex["user-agent"] == "  custom agent  "
+    assert codex["x-stainless-lang"] == "python"
+
+    claude = forwarder._build_upstream_headers(
+        request, "key", "anthropic", {"claude_mimicry": 1,
+                                       "user_agent_override": "claude custom"})
+    assert claude["user-agent"] == "claude custom"
+    assert claude["x-stainless-lang"] == "node"
+    assert claude["x-stainless-runtime"] == "node"
+
+
+def test_cli_version_detection_is_cached_and_uses_fallback(monkeypatch):
+    calls = []
+    monkeypatch.setattr(forwarder.shutil, "which", lambda cli: "/usr/bin/" + cli)
+
+    class Result:
+        stdout = "codex-cli 0.181.2\n"
+        stderr = ""
+        returncode = 0
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return Result()
+
+    monkeypatch.setattr(forwarder.subprocess, "run", run)
+    forwarder._cli_user_agent.cache_clear()
+    assert forwarder._cli_user_agent("codex").startswith("codex_cli_rs/0.181.2 (")
+    assert forwarder._cli_user_agent("codex").startswith("codex_cli_rs/0.181.2 (")
+    assert len(calls) == 1
+
+    monkeypatch.setattr(forwarder.shutil, "which", lambda cli: None)
+    forwarder._cli_user_agent.cache_clear()
+    assert forwarder._cli_user_agent("codex") == "codex_cli_rs/0.180.0 (Ubuntu 26.04; x86_64)"
+    forwarder._cli_user_agent.cache_clear()
+
+
+def test_cli_version_failure_uses_fallback_even_if_stderr_has_version(monkeypatch):
+    monkeypatch.setattr(forwarder.shutil, "which", lambda cli: "/usr/bin/" + cli)
+
+    class Result:
+        stdout = ""
+        stderr = "error while checking version 9.9.9"
+        returncode = 1
+
+    monkeypatch.setattr(forwarder.subprocess, "run", lambda *args, **kwargs: Result())
+    forwarder._cli_user_agent.cache_clear()
+    assert forwarder._cli_user_agent("codex") == "codex_cli_rs/0.180.0 (Ubuntu 26.04; x86_64)"
+    forwarder._cli_user_agent.cache_clear()
+
+
+def test_user_agent_override_rejects_header_line_breaks():
+    with pytest.raises(main.HTTPException):
+        main._validated_endpoint_fields({"user_agent_override": "safe\r\nX-Injected: yes"})
+    request = _Req({"user-agent": "client-agent"})
+    with pytest.raises(ValueError):
+        forwarder._build_upstream_headers(
+            request, "key", "openai", {"codex_mimicry": 1,
+                                        "user_agent_override": "safe\nInjected: yes"})
 
 
 def test_gemini_url_never_doubles_the_version_segment():
